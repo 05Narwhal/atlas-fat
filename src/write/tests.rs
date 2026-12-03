@@ -590,3 +590,28 @@ fn outside_cuts() {
         }
     }
 }
+
+/// Times a 64 MiB file and 10 000 small files on the image named by
+/// `ATLAS_FAT_TIME_IMAGE` (a blank FAT32 or FAT16 of 128 MiB or more).
+#[test]
+#[ignore = "a measurement: run in release"]
+fn time_the_heavy_writes() {
+    let path = std::env::var("ATLAS_FAT_TIME_IMAGE").expect("ATLAS_FAT_TIME_IMAGE");
+    for op in ops::standard(4096).into_iter().filter(|o| o.heavy) {
+        let blank = std::fs::read(&path).unwrap();
+        let work = format!("{path}.work");
+        std::fs::write(&work, &blank).unwrap();
+        let fs = mount_writable(
+            Arc::new(FileTarget::open(std::path::Path::new(&work)).unwrap()),
+            WriteOptions::default(),
+        )
+        .unwrap();
+        let at = std::time::Instant::now();
+        op.run(&fs).unwrap();
+        fs.writer().unwrap().close().unwrap();
+        let took = at.elapsed();
+        writeln!(std::io::stdout(), "{}: {took:?}", op.name).unwrap();
+        drop(fs);
+        std::fs::remove_file(&work).unwrap();
+    }
+}

@@ -195,17 +195,33 @@ impl FatTable {
     /// The caller keeps `count` small (65536 at most is the convention).
     pub fn values(&self, first: u32, count: u32, out: &mut Vec<u32>) -> Result<()> {
         let end = first.saturating_add(count).min(self.entries);
-        if self.kind == FatKind::Fat32 && self.mem.is_none() && first < end {
+        let width = match self.kind {
+            FatKind::Fat32 => 4usize,
+            FatKind::Fat16 => 2,
+            FatKind::Fat12 => 0,
+        };
+        if width != 0 && first < end {
+            // One read for the whole run: a free-space search asks for many.
             let n = usize::try_from(end.saturating_sub(first)).unwrap_or(0);
-            let mut bytes = vec![0u8; n.saturating_mul(4)];
-            self.read(u64::from(first).saturating_mul(4), &mut bytes)?;
-            out.extend(
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| u32::from_le_bytes(*c) & 0x0FFF_FFFF),
-            );
+            let mut bytes = vec![0u8; n.saturating_mul(width)];
+            self.read(u64::from(first).saturating_mul(width as u64), &mut bytes)?;
+            if width == 4 {
+                out.extend(
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| u32::from_le_bytes(*c) & 0x0FFF_FFFF),
+                );
+            } else {
+                out.extend(
+                    bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u32::from(u16::from_le_bytes(*c))),
+                );
+            }
             return Ok(());
         }
         for n in first..end {
@@ -222,8 +238,11 @@ impl FatTable {
         let mut at = from.max(2);
         let end = to.min(self.entries);
         let mut values = Vec::new();
+        // A small file asks for a cluster or two: read little at first.
+        let mut piece = 64u32;
         while at < end && got < want {
-            let take = end.saturating_sub(at).min(65_536);
+            let take = end.saturating_sub(at).min(piece);
+            piece = piece.saturating_mul(4).min(65_536);
             values.clear();
             self.values(at, take, &mut values)?;
             for (i, &v) in values.iter().enumerate() {
