@@ -6,7 +6,10 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem, NewTimes, NodeKind, Stream};
+use atlas_fs_core::fs::{
+    DirBatch, DirProgress, FileAttributes, FileSystem, NewTimes, NodeKind, SetTimes, Stream,
+    Timestamp,
+};
 use atlas_fs_core::io::block::{BlockTarget, MemSource, MemTarget, WritableSlice};
 use atlas_fs_core::io::file::FileTarget;
 use atlas_fs_core::testkit::ops::{self, Data, Op, Step};
@@ -460,6 +463,7 @@ fn outside_images() {
             .map(|n| format!("{under}{n}"))
             .collect();
         op.run(&fs).unwrap();
+        mark(&fs, &format!("{under}lower.txt"));
         let report = fs.writer().unwrap().check().unwrap();
         assert!(report.is_clean(), "{name}: {report:?}");
         fs.writer().unwrap().close().unwrap();
@@ -468,6 +472,87 @@ fn outside_images() {
             op.after().expect_json(&name, &format, &absent),
         )
         .unwrap();
+    }
+}
+
+/// The time [`mark`] sets: 2023-11-14 22:13:20 UTC.
+const MARK_TIME: i64 = 1_700_000_000;
+
+/// The writer's extras on the file at `path`: read-only, hidden and a time.
+fn mark(fs: &dyn FileSystem, path: &str) {
+    try_mark(fs, path).unwrap();
+}
+
+fn try_mark(fs: &dyn FileSystem, path: &str) -> atlas_fs_core::error::Result<()> {
+    let node = ops::find(fs, path)?;
+    let writer = fs.writer().unwrap();
+    writer.set_attributes(
+        node,
+        FileAttributes(
+            FileAttributes::READ_ONLY | FileAttributes::HIDDEN | FileAttributes::ARCHIVE,
+        ),
+    )?;
+    writer.set_times(
+        node,
+        &SetTimes {
+            modified: Some(Timestamp::from_unix(MARK_TIME, 0)),
+            ..SetTimes::default()
+        },
+    )
+}
+
+#[test]
+fn attributes_and_times_survive_cuts_and_read_back() {
+    for kind in KINDS {
+        let op = Op {
+            name: "marks",
+            setup: vec![Step::Create(
+                "marked.txt".into(),
+                Data { len: 700, seed: 3 },
+            )],
+            steps: vec![],
+            heavy: false,
+        };
+        let image = prepared(standard(kind).image, &op);
+        for mode in MODES {
+            let report = run_crash_cuts(
+                mode,
+                &mut || image.clone(),
+                &mut |device: Arc<dyn BlockTarget>| {
+                    let fs = mount_writable(device, WriteOptions::new(3600))?;
+                    try_mark(&fs, "marked.txt")?;
+                    fs.writer().unwrap().close()
+                },
+                &mut |_, image| {
+                    let report = report_of(image);
+                    if !report.is_crash_safe() {
+                        return Err(format!("damage: {:?}", report.problems));
+                    }
+                    let fs = crate::mount(Arc::new(MemSource::new(image.to_vec())))
+                        .map_err(|e| e.to_string())?;
+                    let node = ops::find(&fs, "marked.txt").map_err(|e| e.to_string())?;
+                    if read(&fs, node) != (Data { len: 700, seed: 3 }).bytes() {
+                        return Err("the contents changed".into());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(report.is_clean(), "{kind:?} {mode:?}: {report}");
+        }
+        let (target, fs) = open(image.clone());
+        mark(&fs, "marked.txt");
+        fs.writer().unwrap().close().unwrap();
+        let again = crate::mount(Arc::new(MemSource::new(target.snapshot()))).unwrap();
+        let md = again
+            .metadata(ops::find(&again, "marked.txt").unwrap())
+            .unwrap();
+        // The reader gives FAT's local time as it is stored.
+        assert_eq!(
+            md.modified.map(|t| t.unix_seconds()),
+            Some(MARK_TIME + 3600),
+            "{kind:?}"
+        );
     }
 }
 
