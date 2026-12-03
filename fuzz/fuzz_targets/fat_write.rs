@@ -146,7 +146,7 @@ fuzz_target!(|data: &[u8]| {
     }
     if let Some(node) = pick(1) {
         let _ = fs.overwrite(node, &mut content.as_slice(), len, &times, go);
-        let _ = fs.set_attributes(node, FileAttributes::HIDDEN);
+        let _ = fs.set_attributes(node, FileAttributes(FileAttributes::HIDDEN));
         let set = SetTimes {
             modified: Some(Timestamp::from_unix(i64::from(steer(2)) << 24, 0)),
             ..SetTimes::default()
