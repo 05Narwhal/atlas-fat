@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
-//! FAT12, FAT16 and FAT32 (`fatgen103`), read-only.
+//! FAT12, FAT16 and FAT32 (`fatgen103`): reading ([`mount`]) and writing
+//! ([`write`]).
 //!
 //! [`mount`] parses the boot sector ([`boot`]), loads the first FAT
 //! ([`table`]) and answers the [`FileSystem`] calls. Directories are

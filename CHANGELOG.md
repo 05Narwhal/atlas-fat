@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+Writing: `write::mount_writable` (`FileSystemWrite`: create, overwrite, rename, move, remove, attributes, times, check) and `write::check`.
+
 ## 26.0.2-a
 
 Crate metadata: the documentation link now points to https://disk-atlas.julianloy.com/docs and the homepage field is removed. No code changes.

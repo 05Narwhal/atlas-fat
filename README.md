@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/atlas-fat.svg)](https://crates.io/crates/atlas-fat) [![docs](https://img.shields.io/badge/docs-disk--atlas.julianloy.com-blue)](https://disk-atlas.julianloy.com/docs) [![CI](https://github.com/05Narwhal/atlas-fat/actions/workflows/ci.yml/badge.svg)](https://github.com/05Narwhal/atlas-fat/actions/workflows/ci.yml) ![License](https://img.shields.io/crates/l/atlas-fat.svg)
 
-**A read-only FAT12, FAT16 and FAT32 reader.**
+**A FAT12, FAT16 and FAT32 reader and writer.**
 
 FAT is on SD cards, USB sticks, firmware partitions and old DOS and Windows disks. `atlas-fat` mounts those volumes from any `BlockSource` and implements `atlas_fs_core::fs::FileSystem`, so folders, names, file content and allocation come through the same trait as every other `atlas-*` reader.
 
@@ -12,6 +12,12 @@ FAT is on SD cards, USB sticks, firmware partitions and old DOS and Windows disk
 - **Short names** (8.3, OEM code page 437) and **long names** (UTF-16), with the case flags Windows NT writes.
 - Cluster chains are read through a bounded, loop-checked walker, so a damaged FAT is an error and never a hang.
 - Allocation reporting through the shared trait.
+- **Writing** (`write::mount_writable`): create files and folders, overwrite, rename, move, remove, attributes and times, through `atlas_fs_core::fs::FileSystemWrite`. Names get Windows-style 8.3 aliases and NT case bits.
+- **A consistency check** (`write::check`): FAT copies, chains, folders and lost clusters, telling damage apart from what a cut-off write leaves.
+
+## Writing and power cuts
+
+FAT has no journal. Writes are ordered so that a cut leaves only what `fsck.fat -a` repairs without losing a file's contents: clusters are marked before data is written, data before the folder entry. A rename that moves its entries writes the new ones before it deletes the old, so a cut can leave the item under both names; the repair keeps the contents under one. The volume is marked "not cleanly unmounted" while mounted writable, and a volume found marked is refused.
 
 ## Quick start
 
@@ -47,8 +53,8 @@ The cluster-chain walker is public because the **exFAT**, **ISO 9660** and **UDF
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Read-only.** Nothing in this crate writes to a disk or image.
-- **Fuzzed.** A `cargo-fuzz` target in `fuzz/` runs the parser on arbitrary bytes.
+- **Writes only when asked.** `mount` never writes; `write::mount_writable` takes a target that can be written.
+- **Fuzzed.** `cargo-fuzz` targets in `fuzz/` run the reader and the writer on arbitrary bytes.
 
 ## Feature flags
 

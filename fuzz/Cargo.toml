@@ -26,3 +26,10 @@ path = "fuzz_targets/fat_mount.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fat_write"
+path = "fuzz_targets/fat_write.rs"
+test = false
+doc = false
+bench = false

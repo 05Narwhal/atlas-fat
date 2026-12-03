@@ -43,8 +43,12 @@ mod tests {
         };
         let mount_dir = Path::new(&root).join("fat_mount");
         fs::create_dir_all(&mount_dir).expect("create seed directory");
+        let write_dir = Path::new(&root).join("fat_write");
+        fs::create_dir_all(&write_dir).expect("create seed directory");
         for (name, image) in volumes() {
             fs::write(mount_dir.join(name), &image).expect("write mount seed");
+            // The writer starts from the same volumes.
+            fs::write(write_dir.join(name), &image).expect("write seed");
         }
     }
 

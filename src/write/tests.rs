@@ -7,7 +7,8 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem, NewTimes, NodeKind, Stream};
-use atlas_fs_core::io::block::{BlockTarget, MemSource, MemTarget};
+use atlas_fs_core::io::block::{BlockTarget, MemSource, MemTarget, WritableSlice};
+use atlas_fs_core::io::file::FileTarget;
 use atlas_fs_core::testkit::ops::{self, Data, Op, Step};
 use atlas_fs_core::testkit::{CrashCuts, CutMode, run_crash_cuts};
 
@@ -264,10 +265,8 @@ fn the_standard_operations_survive_a_cut_anywhere() {
     }
 }
 
-/// A rename that cannot be rewritten in place, a case-only one and a folder
-/// move: the cuts the standard set does not reach.
-#[test]
-fn renames_that_move_entries_survive_a_cut_anywhere() {
+/// Renames that put the entries somewhere else.
+fn moving_renames() -> Vec<Op> {
     let d = |len, seed| Data { len, seed };
     let p = String::from;
     let longer = "a much longer name that needs more entries.txt";
@@ -277,7 +276,7 @@ fn renames_that_move_entries_survive_a_cut_anywhere() {
         steps,
         heavy: false,
     };
-    let list = [
+    vec![
         op(
             "rename-longer",
             vec![Step::Create(p("short.txt"), d(3000, 1))],
@@ -293,7 +292,14 @@ fn renames_that_move_entries_survive_a_cut_anywhere() {
             ],
             vec![Step::Rename(p("a/moves"), p("b/moves"))],
         ),
-    ];
+    ]
+}
+
+/// A rename that cannot be rewritten in place, a case-only one and a folder
+/// move: the cuts the standard set does not reach.
+#[test]
+fn renames_that_move_entries_survive_a_cut_anywhere() {
+    let list = moving_renames();
     for kind in [FatKind::Fat16, FatKind::Fat32] {
         let blank = blank(kind, if kind == FatKind::Fat16 { 6000 } else { 70_000 });
         for op in &list {
@@ -407,18 +413,73 @@ fn the_check_names_damage_and_leftovers() {
     }
 }
 
-/// Writes a tree of every kind of name and operation onto the images in
-/// `ATLAS_FAT_OUTSIDE_DIR` (made by `tools/y4/f2-make.sh`), closes them, and
-/// leaves `<name>.expect.json` beside each for `tools/y4/check-linux.sh fat
-/// --expect`. Run: `cargo test --lib outside_images -- --ignored`.
+/// A volume file for the outside checkers: a bare image, or a disk image
+/// (a fixed VHD, or a raw disk whose name says `4kn`) with an MBR whose first
+/// partition is the volume.
+fn volume_of(path: &std::path::Path) -> Arc<dyn BlockTarget> {
+    let file: Arc<dyn BlockTarget> = Arc::new(FileTarget::open(path).unwrap());
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let sector: u64 = if name.contains("4kn") { 4096 } else { 512 };
+    let mut mbr = [0u8; 512];
+    file.read_at(0, &mut mbr).unwrap();
+    if name.ends_with(".img") && sector == 512 {
+        return file;
+    }
+    let le = |at: usize| u64::from(u32::from_le_bytes(mbr[at..at + 4].try_into().unwrap()));
+    let (start, count) = (le(446 + 8) * sector, le(446 + 12) * sector);
+    Arc::new(WritableSlice::new(file, start, count).unwrap())
+}
+
+/// Writes a tree of every kind of name and operation onto the volumes in
+/// `ATLAS_FAT_OUTSIDE_DIR` (blank images from `tools/y4/f2-make.sh`, or
+/// copies of Windows' reference disks), closes them, and leaves
+/// `<name>.expect.json` beside each for `tools/y4/check-linux.sh fat
+/// --expect`. On a disk image the tree goes under `atlas`, beside what is
+/// there. Run: `cargo test --lib outside_images -- --ignored`.
 #[test]
 #[ignore = "writes images for the outside checkers"]
 fn outside_images() {
-    use atlas_fs_core::io::file::FileTarget;
     let dir = std::env::var("ATLAS_FAT_OUTSIDE_DIR").expect("ATLAS_FAT_OUTSIDE_DIR");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "img" && e != "vhd") {
+            continue;
+        }
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let target = volume_of(&path);
+        let small = target.len() < 8 << 20;
+        let disk = path.extension().is_some_and(|e| e == "vhd") || name.contains("4kn");
+        let fs = mount_writable(target, WriteOptions::new(3600)).unwrap();
+        let format = fs.info().format.expect("a format").to_lowercase();
+        // A FAT32 volume's FSInfo has to be found, or its stale count stays.
+        assert_eq!(fs.fs_info.is_some(), format == "fat32", "{name}");
+        let under = if disk { "atlas/" } else { "" };
+        let op = outside_op(under, if small { 600_000 } else { 3 << 20 });
+        let absent: Vec<String> = ["Hello World.txt", "UPPER.TXT", ".hidden", "docs"]
+            .iter()
+            .map(|n| format!("{under}{n}"))
+            .collect();
+        op.run(&fs).unwrap();
+        let report = fs.writer().unwrap().check().unwrap();
+        assert!(report.is_clean(), "{name}: {report:?}");
+        fs.writer().unwrap().close().unwrap();
+        std::fs::write(
+            path.with_extension("expect.json"),
+            op.after().expect_json(&name, &format, &absent),
+        )
+        .unwrap();
+    }
+}
+
+/// The operations of [`outside_images`], with every path under `under`.
+fn outside_op(under: &str, big: u64) -> Op {
     let d = |len: u64, seed: u64| Data { len, seed };
-    let p = String::from;
-    let mut steps = vec![
+    let p = |s: &str| format!("{under}{s}");
+    let mut steps = Vec::new();
+    if let Some(folder) = under.strip_suffix('/') {
+        steps.push(Step::Folder(folder.to_owned()));
+    }
+    steps.extend([
         Step::Folder(p("docs")),
         Step::Folder(p("docs/deep")),
         Step::Create(p("Hello World.txt"), d(100, 1)),
@@ -429,17 +490,20 @@ fn outside_images() {
         Step::Create(p("a b.txt"), d(513, 6)),
         Step::Create(p(".hidden"), d(12, 7)),
         Step::Create(p("two.dots.txt"), d(3, 8)),
-        Step::Create(p("docs/deep/big.bin"), d(3 << 20, 9)),
+        Step::Create(p("docs/deep/big.bin"), d(big, 9)),
         Step::Folder(p("many")),
-    ];
+    ]);
     for i in 0..6 {
         steps.push(Step::Create(
-            format!("long file name {i}.txt"),
+            p(&format!("long file name {i}.txt")),
             d(10 + i, 20 + i),
         ));
     }
     for i in 0..200 {
-        steps.push(Step::Create(format!("many/file {i:05}"), d(16, 100 + i)));
+        steps.push(Step::Create(
+            p(&format!("many/file {i:05}")),
+            d(16, 100 + i),
+        ));
     }
     steps.extend([
         Step::Rename(
@@ -452,33 +516,77 @@ fn outside_images() {
         Step::Remove(p("UPPER.TXT")),
         Step::Remove(p(".hidden")),
     ]);
-    let op = Op {
+    Op {
         name: "outside",
         setup: vec![],
         steps,
         heavy: false,
-    };
-    let absent = vec![
-        p("Hello World.txt"),
-        p("UPPER.TXT"),
-        p(".hidden"),
-        p("docs"),
-    ];
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|e| e != "img") {
-            continue;
+    }
+}
+
+/// For each blank image `cut-*.img` in `ATLAS_FAT_OUTSIDE_DIR`, cuts every
+/// standard operation in every mode and writes one image for each different
+/// kind of leftover found, with the files no cut may touch in its
+/// `expect.json`: for `tools/y4/check-linux.sh fat --replay --expect`.
+#[test]
+#[ignore = "writes images for the outside checkers"]
+fn outside_cuts() {
+    let dir = std::env::var("ATLAS_FAT_OUTSIDE_DIR").expect("ATLAS_FAT_OUTSIDE_DIR");
+    let dir = std::path::PathBuf::from(dir);
+    let blanks: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            n.starts_with("cut-") && n.ends_with(".img")
+        })
+        .collect();
+    for path in blanks {
+        let blank = std::fs::read(&path).unwrap();
+        let kind = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let format = kind.trim_start_matches("cut-").to_owned();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut list = ops::standard(cluster_size(&blank));
+        list.retain(|o| !o.heavy);
+        list.extend(moving_renames());
+        for op in &list {
+            let image = prepared(blank.clone(), op);
+            let kept = op.before().unchanged(&op.after());
+            for mode in MODES {
+                let report = run_crash_cuts(
+                    mode,
+                    &mut || image.clone(),
+                    &mut |device: Arc<dyn BlockTarget>| {
+                        let fs = mount_writable(device, WriteOptions::default())?;
+                        let r = op.run(&fs);
+                        let _ = fs.writer().unwrap().close();
+                        r
+                    },
+                    &mut |cut, image| {
+                        judge(op, image)?;
+                        // What is wrong, without the numbers: one image each.
+                        let mut shape: Vec<String> = report_of(image)
+                            .problems
+                            .iter()
+                            .map(|p| p.message.replace(|c: char| c.is_ascii_digit(), ""))
+                            .collect();
+                        shape.sort();
+                        let what = shape.join(";");
+                        let leftovers: Vec<&str> = what
+                            .split(';')
+                            .filter(|s| !s.contains("dirty") && !s.contains("cleanly"))
+                            .collect();
+                        if seen.insert(leftovers.join(";")) {
+                            let name = format!("{kind}-{}-{mode:?}-{cut}", op.name);
+                            ops::dump(&dir, &name, &format, image, &kept, &[])
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(report.is_clean(), "{kind} {} {mode:?}: {report}", op.name);
+            }
         }
-        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let target: Arc<dyn BlockTarget> = Arc::new(FileTarget::open(&path).unwrap());
-        let fs = mount_writable(target, WriteOptions::new(3600)).unwrap();
-        op.run(&fs).unwrap();
-        fs.writer().unwrap().close().unwrap();
-        let format = name.split('-').next_back().unwrap_or("fat").to_owned();
-        std::fs::write(
-            path.with_extension("expect.json"),
-            op.after().expect_json(&name, &format, &absent),
-        )
-        .unwrap();
     }
 }
