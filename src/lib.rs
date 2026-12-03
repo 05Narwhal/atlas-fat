@@ -89,6 +89,7 @@ pub mod dir;
 #[doc(hidden)]
 pub mod fuzz_seeds;
 pub mod table;
+pub mod write;
 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -141,15 +142,7 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Fat> {
     } else {
         0
     };
-    let mut fat = Fat {
-        source,
-        geo,
-        table,
-        root,
-        info: VolumeInfo::new(""),
-    };
-    fat.info = fat.volume_info();
-    Ok(fat)
+    Ok(Fat::from_parts(source, geo, table, root))
 }
 
 fn not_found(node: u64) -> Error {
@@ -157,6 +150,35 @@ fn not_found(node: u64) -> Error {
 }
 
 impl Fat {
+    /// A volume from a table already loaded (the writer shares its table
+    /// with this reader).
+    pub(crate) fn from_parts(
+        source: Arc<dyn BlockSource>,
+        geo: Geometry,
+        table: Arc<FatTable>,
+        root: u64,
+    ) -> Self {
+        let mut fat = Self {
+            source,
+            geo,
+            table,
+            root,
+            info: VolumeInfo::new(""),
+        };
+        fat.info = fat.volume_info();
+        fat
+    }
+
+    /// The table, shared with the writer.
+    pub(crate) fn table(&self) -> &Arc<FatTable> {
+        &self.table
+    }
+
+    /// The short entry at `node`, as [`Fat::entry_at`] checks it.
+    pub(crate) fn short_entry(&self, node: NodeId) -> Result<ShortEntry> {
+        self.entry_at(node)
+    }
+
     /// The geometry the boot sector gave.
     pub fn geometry(&self) -> &Geometry {
         &self.geo

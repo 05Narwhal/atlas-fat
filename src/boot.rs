@@ -88,6 +88,17 @@ pub struct Geometry {
     pub data_offset: u64,
     /// The volume label of the boot sector, as stored.
     pub label: [u8; 11],
+    /// Copies of the FAT.
+    pub fats: u32,
+    /// Bytes of one FAT copy (the boot sector's sectors per FAT).
+    pub fat_len: u64,
+    /// FAT32: sector of the FSInfo structure, else 0.
+    pub fs_info_sector: u32,
+    /// FAT32: the `ExtFlags` word (bit 7: one FAT only is kept up to date,
+    /// bits 0..3 say which), else 0.
+    pub ext_flags: u16,
+    /// FAT32: the file system version word, else 0.
+    pub fs_version: u16,
 }
 
 impl Geometry {
@@ -293,6 +304,23 @@ pub fn parse(sector: &[u8]) -> Result<Geometry> {
         root_cluster,
         data_offset,
         label: label_at(sector, label_at_byte),
+        fats,
+        fat_len,
+        fs_info_sector: if kind == FatKind::Fat32 {
+            u32::from(le16(sector, 48))
+        } else {
+            0
+        },
+        ext_flags: if kind == FatKind::Fat32 {
+            le16(sector, 40)
+        } else {
+            0
+        },
+        fs_version: if kind == FatKind::Fat32 {
+            le16(sector, 42)
+        } else {
+            0
+        },
     })
 }
 

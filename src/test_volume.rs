@@ -194,6 +194,12 @@ impl VolumeBuilder {
         self
     }
 
+    /// Clusters in the data area.
+    pub fn clusters(&mut self, clusters: u32) -> &mut Self {
+        self.clusters = clusters;
+        self
+    }
+
     /// Sectors per cluster.
     pub fn sectors_per_cluster(&mut self, spc: u32) -> &mut Self {
         self.spc = spc;

@@ -4,7 +4,7 @@
 //! The file allocation table: one entry per cluster, linking a file's
 //! clusters into a chain.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use super::boot::{FatKind, Geometry};
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
@@ -16,6 +16,11 @@ use atlas_fs_core::io::block::BlockSource;
 pub const MEM_LIMIT: u64 = 64 * 1024 * 1024;
 
 const STRUCTURE: &str = "file allocation table";
+
+fn read_guard(lock: &RwLock<Vec<u8>>) -> RwLockReadGuard<'_, Vec<u8>> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// What a FAT entry says about the cluster after the one it belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +41,7 @@ pub enum Next {
 pub struct FatTable {
     kind: FatKind,
     /// The whole table, when it is small enough to keep.
-    mem: Option<Vec<u8>>,
+    mem: Option<RwLock<Vec<u8>>>,
     source: Arc<dyn BlockSource>,
     /// Byte offset of the table in `source`.
     offset: u64,
@@ -74,7 +79,7 @@ impl FatTable {
             })?;
             let mut bytes = vec![0u8; len];
             source.read_bulk(geo.fat_offset, &mut bytes)?;
-            Some(bytes)
+            Some(RwLock::new(bytes))
         } else {
             None
         };
@@ -95,7 +100,8 @@ impl FatTable {
 
     /// Reads `out.len()` bytes at `pos` of the table.
     fn read(&self, pos: u64, out: &mut [u8]) -> Result<()> {
-        if let Some(mem) = &self.mem {
+        if let Some(lock) = &self.mem {
+            let mem = read_guard(lock);
             let src = usize::try_from(pos)
                 .ok()
                 .and_then(|p| Some(p..p.checked_add(out.len())?))
@@ -208,9 +214,154 @@ impl FatTable {
         Ok(())
     }
 
+    /// Free clusters from `from` on, as `(first, length)` runs, until `want`
+    /// clusters are found or the table ends. One pass over the table.
+    pub fn free_runs(&self, from: u32, to: u32, want: u64) -> Result<Vec<(u32, u32)>> {
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let mut got = 0u64;
+        let mut at = from.max(2);
+        let end = to.min(self.entries);
+        let mut values = Vec::new();
+        while at < end && got < want {
+            let take = end.saturating_sub(at).min(65_536);
+            values.clear();
+            self.values(at, take, &mut values)?;
+            for (i, &v) in values.iter().enumerate() {
+                if v != 0 || got >= want {
+                    continue;
+                }
+                let c = at.saturating_add(u32::try_from(i).unwrap_or(0));
+                match runs.last_mut() {
+                    Some((first, len)) if first.saturating_add(*len) == c => {
+                        *len = len.saturating_add(1);
+                    }
+                    _ => runs.push((c, 1)),
+                }
+                got = got.saturating_add(1);
+            }
+            at = at.saturating_add(take);
+        }
+        Ok(runs)
+    }
+
+    /// Clusters whose entry is 0, counted by reading the table (in memory or
+    /// not).
+    pub fn count_free_scan(&self) -> Result<u64> {
+        let mut free = 0u64;
+        let mut at = 2u32;
+        let mut values = Vec::new();
+        while at < self.entries {
+            let take = self.entries.saturating_sub(at).min(65_536);
+            values.clear();
+            self.values(at, take, &mut values)?;
+            free = free.saturating_add(values.iter().filter(|&&v| v == 0).count() as u64);
+            at = at.saturating_add(take);
+        }
+        Ok(free)
+    }
+
+    /// The first free cluster in `from..to` (cluster numbers, clamped to the
+    /// volume), or `None`.
+    pub fn find_free(&self, from: u32, to: u32) -> Result<Option<u32>> {
+        let mut at = from.max(2);
+        let end = to.min(self.entries);
+        let mut values = Vec::new();
+        while at < end {
+            let take = end.saturating_sub(at).min(4096);
+            values.clear();
+            self.values(at, take, &mut values)?;
+            if let Some(i) = values.iter().position(|&v| v == 0) {
+                return Ok(Some(at.saturating_add(u32::try_from(i).unwrap_or(0))));
+            }
+            at = at.saturating_add(take);
+        }
+        Ok(None)
+    }
+
+    /// Sets entries: `(cluster, raw value)` pairs. FAT32 keeps the top four
+    /// bits of each entry. The in-memory table changes, and the result is
+    /// the bytes that changed, as `(offset in the FAT, new bytes)` spans,
+    /// sorted and joined where they touch, for the caller to write to every
+    /// FAT copy. Nothing is written to the source here.
+    pub fn apply(&self, edits: &[(u32, u32)]) -> Result<Vec<(u64, Vec<u8>)>> {
+        let mut overlay: std::collections::BTreeMap<u64, u8> = std::collections::BTreeMap::new();
+        for &(n, value) in edits {
+            if n < 1 || n >= self.entries {
+                return Err(Corruption::new(
+                    STRUCTURE,
+                    Location::Object(u64::from(n)),
+                    CorruptKind::OutOfRange {
+                        field: "cluster",
+                        value: u64::from(n),
+                        limit_name: "FAT entries",
+                        limit: u64::from(self.entries),
+                    },
+                )
+                .into());
+            }
+            let n64 = u64::from(n);
+            let (pos, width) = match self.kind {
+                FatKind::Fat12 => (n64.saturating_add(n64 / 2), 2usize),
+                FatKind::Fat16 => (n64.saturating_mul(2), 2),
+                FatKind::Fat32 => (n64.saturating_mul(4), 4),
+            };
+            let mut cur = [0u8; 4];
+            let span = cur.get_mut(..width).unwrap_or(&mut []);
+            self.read(pos, span)?;
+            for (k, b) in span.iter_mut().enumerate() {
+                if let Some(&over) = overlay.get(&pos.saturating_add(k as u64)) {
+                    *b = over;
+                }
+            }
+            match self.kind {
+                FatKind::Fat12 => {
+                    let word = u16::from_le_bytes([cur[0], cur[1]]);
+                    let v = (value & 0x0FFF) as u16;
+                    let word = if n % 2 == 1 {
+                        (word & 0x000F) | (v << 4)
+                    } else {
+                        (word & 0xF000) | v
+                    };
+                    cur[..2].copy_from_slice(&word.to_le_bytes());
+                }
+                FatKind::Fat16 => {
+                    cur[..2].copy_from_slice(&((value & 0xFFFF) as u16).to_le_bytes())
+                }
+                FatKind::Fat32 => {
+                    let old = u32::from_le_bytes(cur);
+                    cur = ((old & 0xF000_0000) | (value & 0x0FFF_FFFF)).to_le_bytes();
+                }
+            }
+            for (k, &b) in cur.iter().take(width).enumerate() {
+                overlay.insert(pos.saturating_add(k as u64), b);
+            }
+        }
+        if let Some(lock) = &self.mem {
+            let mut mem = lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (&pos, &b) in &overlay {
+                if let Some(slot) = usize::try_from(pos).ok().and_then(|p| mem.get_mut(p)) {
+                    *slot = b;
+                }
+            }
+        }
+        let mut spans: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (pos, b) in overlay {
+            match spans.last_mut() {
+                Some((start, bytes)) if start.saturating_add(bytes.len() as u64) == pos => {
+                    bytes.push(b);
+                }
+                _ => spans.push((pos, vec![b])),
+            }
+        }
+        Ok(spans)
+    }
+
     /// Clusters whose entry is 0, or `None` when the table is not in memory.
     pub fn count_free(&self) -> Option<u64> {
-        let mem = self.mem.as_ref()?;
+        let guard = read_guard(self.mem.as_ref()?);
+        let mem = &*guard;
         let skip = |width: usize| mem.get(width.saturating_mul(2)..).unwrap_or(&[]);
         let live = |width: usize| {
             usize::try_from(self.entries)

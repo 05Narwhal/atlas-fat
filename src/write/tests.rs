@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The writer against the reader and the release bar's test kit.
+
+use std::sync::Arc;
+
+use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem, NewTimes, NodeKind, Stream};
+use atlas_fs_core::io::block::{BlockTarget, MemSource, MemTarget};
+use atlas_fs_core::testkit::ops::{self, Data};
+use atlas_fs_core::testkit::{CutMode, run_crash_cuts};
+
+use super::{WriteOptions, mount_writable};
+use crate::boot::FatKind;
+use crate::test_volume::{VolumeBuilder, standard};
+
+const KINDS: [FatKind; 3] = [FatKind::Fat12, FatKind::Fat16, FatKind::Fat32];
+
+fn open(image: Vec<u8>) -> (Arc<MemTarget>, super::FatWrite) {
+    let target = Arc::new(MemTarget::new(image));
+    let fs = mount_writable(target.clone(), WriteOptions::new(3600)).expect("mount writable");
+    (target, fs)
+}
+
+fn names(fs: &dyn FileSystem, dir: atlas_fs_core::fs::NodeId) -> Vec<String> {
+    let mut stream = fs.read_dir(dir).unwrap();
+    let mut batch = DirBatch::default();
+    let mut out = Vec::new();
+    loop {
+        batch.clear();
+        let p = stream.next_batch(&mut batch, 64).unwrap();
+        out.extend(batch.iter().map(|e| e.name.to_owned()));
+        if p == DirProgress::Done {
+            out.sort();
+            return out;
+        }
+    }
+}
+
+fn read(fs: &dyn FileSystem, node: atlas_fs_core::fs::NodeId) -> Vec<u8> {
+    let s = fs.open(node, Stream::Data).unwrap();
+    let mut b = vec![0u8; usize::try_from(s.len()).unwrap()];
+    s.read_at(0, &mut b).unwrap();
+    b
+}
+
+#[test]
+fn every_operation_reads_back_and_survives_a_remount() {
+    for kind in KINDS {
+        let (target, fs) = open(standard(kind).image);
+        let w = fs.writer().unwrap();
+        let root = fs.root();
+        let go = &mut |_| std::ops::ControlFlow::Continue(());
+        let folder = w
+            .create_dir(root, "New Folder", &NewTimes::default())
+            .unwrap();
+        let data = Data { len: 5000, seed: 9 };
+        let f = w
+            .create_file(
+                folder,
+                "a long file name.txt",
+                &mut data.reader(),
+                data.len,
+                &NewTimes::default(),
+                go,
+            )
+            .unwrap();
+        assert_eq!(read(&fs, f), data.bytes(), "{kind:?}");
+        let small = Data { len: 3, seed: 1 };
+        w.create_file(
+            root,
+            "tiny.bin",
+            &mut small.reader(),
+            3,
+            &NewTimes::default(),
+            go,
+        )
+        .unwrap();
+        assert!(matches!(
+            w.create_file(
+                root,
+                "TINY.BIN",
+                &mut small.reader(),
+                3,
+                &NewTimes::default(),
+                go
+            ),
+            Err(atlas_fs_core::error::Error::AlreadyExists { .. })
+        ));
+        let bigger = Data { len: 9000, seed: 2 };
+        let t = fs.lookup(root, "tiny.bin").unwrap().unwrap();
+        w.overwrite(t, &mut bigger.reader(), 9000, &NewTimes::default(), go)
+            .unwrap();
+        assert_eq!(read(&fs, t), bigger.bytes());
+        w.rename(t, folder, "moved.bin").unwrap();
+        let moved = fs.lookup(folder, "moved.bin").unwrap().unwrap();
+        assert_eq!(read(&fs, moved), bigger.bytes());
+        assert!(fs.lookup(root, "tiny.bin").unwrap().is_none());
+        assert!(matches!(
+            w.remove(folder),
+            Err(atlas_fs_core::error::Error::NotEmpty)
+        ));
+        w.remove(moved).unwrap();
+        w.remove(f).unwrap();
+        w.remove(folder).unwrap();
+        assert!(fs.lookup(root, "New Folder").unwrap().is_none());
+        w.close().unwrap();
+        // A fresh reader sees the same, and the volume is clean again.
+        let again = crate::mount(Arc::new(MemSource::new(target.snapshot()))).unwrap();
+        assert_eq!(
+            names(&again, again.root()),
+            names(&fs, fs.root()),
+            "{kind:?}"
+        );
+        assert!(
+            mount_writable(
+                Arc::new(MemTarget::new(target.snapshot())),
+                WriteOptions::default()
+            )
+            .is_ok()
+        );
+        let _ = NodeKind::File;
+    }
+}
+
+#[test]
+fn a_volume_left_dirty_is_refused() {
+    let (target, _fs) = open(standard(FatKind::Fat16).image);
+    let r = mount_writable(
+        Arc::new(MemTarget::new(target.snapshot())),
+        WriteOptions::default(),
+    );
+    assert!(matches!(
+        r,
+        Err(atlas_fs_core::error::Error::ReadOnly { .. })
+    ));
+}
+
+#[test]
+fn many_names_in_one_folder_grow_it_and_stay_unique() {
+    for kind in [FatKind::Fat16, FatKind::Fat32] {
+        let (_t, fs) = open(standard(kind).image);
+        let w = fs.writer().unwrap();
+        let dir = w
+            .create_dir(fs.root(), "many", &NewTimes::default())
+            .unwrap();
+        let go = &mut |_| std::ops::ControlFlow::Continue(());
+        for i in 0..300 {
+            let d = Data { len: 16, seed: i };
+            w.create_file(
+                dir,
+                &format!("file {i:05}"),
+                &mut d.reader(),
+                16,
+                &NewTimes::default(),
+                go,
+            )
+            .unwrap();
+        }
+        let listed = names(&fs, dir);
+        assert_eq!(listed.len(), 300, "{kind:?}");
+        let n = fs.lookup(dir, "FILE 00123").unwrap().unwrap();
+        assert_eq!(read(&fs, n), Data { len: 16, seed: 123 }.bytes());
+    }
+}
+
+fn blank(kind: FatKind, clusters: u32) -> Vec<u8> {
+    let mut b = VolumeBuilder::new(kind);
+    b.clusters(clusters);
+    b.build().image
+}
+
+#[test]
+fn the_standard_operations_survive_a_cut_anywhere() {
+    for (kind, clusters) in [
+        (FatKind::Fat12, 2000u32),
+        (FatKind::Fat16, 6000),
+        (FatKind::Fat32, 70_000),
+    ] {
+        for op in ops::standard(512).into_iter().filter(|o| !o.heavy) {
+            let prepared = {
+                let (t, fs) = open(blank(kind, clusters));
+                op.prepare(&fs).unwrap();
+                fs.writer().unwrap().close().unwrap();
+                t.snapshot()
+            };
+            let before = op.before();
+            let after = op.after();
+            let report = run_crash_cuts(
+                CutMode::Fail,
+                &mut || prepared.clone(),
+                &mut |device: Arc<dyn BlockTarget>| {
+                    let fs = mount_writable(device, WriteOptions::default())?;
+                    let r = op.run(&fs);
+                    let _ = fs.writer().unwrap().close();
+                    r
+                },
+                &mut |cut, image| {
+                    let fs = crate::mount(Arc::new(MemSource::new(image.to_vec())))
+                        .map_err(|e| format!("mount: {e}"))?;
+                    let b = ops::verify(&fs, &before, false, &[]);
+                    let a = ops::verify(&fs, &after, false, &[]);
+                    // Before or after the operation; the bystander is always whole.
+                    if b.is_empty() || a.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "cut {cut}: neither before ({b:?}) nor after ({a:?})"
+                        ))
+                    }
+                },
+            )
+            .unwrap();
+            assert!(report.is_clean(), "{kind:?} {}: {report}", op.name);
+        }
+    }
+}
+
+/// Writes a tree of every kind of name and operation onto the images in
+/// `ATLAS_FAT_OUTSIDE_DIR` (made by `tools/y4/f2-make.sh`), closes them, and
+/// leaves `<name>.expect.json` beside each for `tools/y4/check-linux.sh fat
+/// --expect`. Run: `cargo test --lib outside_images -- --ignored`.
+#[test]
+#[ignore = "writes images for the outside checkers"]
+fn outside_images() {
+    use atlas_fs_core::io::file::FileTarget;
+    use atlas_fs_core::testkit::ops::{Op, Step};
+    let dir = std::env::var("ATLAS_FAT_OUTSIDE_DIR").expect("ATLAS_FAT_OUTSIDE_DIR");
+    let d = |len: u64, seed: u64| Data { len, seed };
+    let p = String::from;
+    let mut steps = vec![
+        Step::Folder(p("docs")),
+        Step::Folder(p("docs/deep")),
+        Step::Create(p("Hello World.txt"), d(100, 1)),
+        Step::Create(p("UPPER.TXT"), d(0, 2)),
+        Step::Create(p("lower.txt"), d(1, 3)),
+        Step::Create(p("MiXed.Txt"), d(4097, 4)),
+        Step::Create(p("\u{dc}n\u{ef}code name \u{2713}.txt"), d(70_000, 5)),
+        Step::Create(p("a b.txt"), d(513, 6)),
+        Step::Create(p(".hidden"), d(12, 7)),
+        Step::Create(p("two.dots.txt"), d(3, 8)),
+        Step::Create(p("docs/deep/big.bin"), d(3 << 20, 9)),
+        Step::Folder(p("many")),
+    ];
+    for i in 0..6 {
+        steps.push(Step::Create(
+            format!("long file name {i}.txt"),
+            d(10 + i, 20 + i),
+        ));
+    }
+    for i in 0..200 {
+        steps.push(Step::Create(format!("many/file {i:05}"), d(16, 100 + i)));
+    }
+    steps.extend([
+        Step::Rename(
+            p("Hello World.txt"),
+            p("docs/hello renamed with a very long name for more entries.txt"),
+        ),
+        Step::Rename(p("docs"), p("documents")),
+        Step::Overwrite(p("lower.txt"), d(200_000, 30)),
+        Step::Overwrite(p("documents/deep/big.bin"), d(5, 31)),
+        Step::Remove(p("UPPER.TXT")),
+        Step::Remove(p(".hidden")),
+    ]);
+    let op = Op {
+        name: "outside",
+        setup: vec![],
+        steps,
+        heavy: false,
+    };
+    let absent = vec![
+        p("Hello World.txt"),
+        p("UPPER.TXT"),
+        p(".hidden"),
+        p("docs"),
+    ];
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "img") {
+            continue;
+        }
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let target: Arc<dyn BlockTarget> = Arc::new(FileTarget::open(&path).unwrap());
+        let fs = mount_writable(target, WriteOptions::new(3600)).unwrap();
+        op.run(&fs).unwrap();
+        fs.writer().unwrap().close().unwrap();
+        let format = name.split('-').next_back().unwrap_or("fat").to_owned();
+        std::fs::write(
+            path.with_extension("expect.json"),
+            op.after().expect_json(&name, &format, &absent),
+        )
+        .unwrap();
+    }
+}
