@@ -274,6 +274,11 @@ impl Lfn {
         self.complete = self.expect == 0;
     }
 
+    /// True when a whole run of entries has been collected.
+    pub fn is_complete(&self) -> bool {
+        self.complete && self.total != 0
+    }
+
     /// Appends the long name when the collected entries are complete and
     /// belong to the short entry `short`. False (nothing appended) otherwise.
     pub fn name_into(&self, short: &[u8; 11], out: &mut String) -> bool {

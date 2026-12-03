@@ -3,12 +3,13 @@
 
 //! The writer against the reader and the release bar's test kit.
 
+use std::io::Write as _;
 use std::sync::Arc;
 
 use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem, NewTimes, NodeKind, Stream};
 use atlas_fs_core::io::block::{BlockTarget, MemSource, MemTarget};
-use atlas_fs_core::testkit::ops::{self, Data};
-use atlas_fs_core::testkit::{CutMode, run_crash_cuts};
+use atlas_fs_core::testkit::ops::{self, Data, Op, Step};
+use atlas_fs_core::testkit::{CrashCuts, CutMode, run_crash_cuts};
 
 use super::{WriteOptions, mount_writable};
 use crate::boot::FatKind;
@@ -170,6 +171,79 @@ fn blank(kind: FatKind, clusters: u32) -> Vec<u8> {
     b.build().image
 }
 
+const MODES: [CutMode; 3] = [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector];
+
+fn cluster_size(image: &[u8]) -> u64 {
+    u64::from(crate::boot::parse(&image[..512]).unwrap().cluster_size)
+}
+
+fn report_of(image: &[u8]) -> atlas_fs_core::fs::CheckReport {
+    super::check(Arc::new(MemSource::new(image.to_vec()))).expect("check")
+}
+
+/// A volume holding what `op` sets up, closed.
+fn prepared(blank: Vec<u8>, op: &Op) -> Vec<u8> {
+    let (t, fs) = open(blank);
+    op.prepare(&fs).unwrap();
+    fs.writer().unwrap().close().unwrap();
+    let image = t.snapshot();
+    let report = report_of(&image);
+    assert!(report.is_clean(), "{} setup: {report:?}", op.name);
+    image
+}
+
+/// What a cut-off `op` may leave: no damage, and the files as they were
+/// before it or are after it (a rename may show both names; a run of
+/// creations stops anywhere).
+fn judge(op: &Op, image: &[u8]) -> Result<(), String> {
+    let report = report_of(image);
+    if !report.is_crash_safe() {
+        return Err(format!("damage: {:?}", report.problems));
+    }
+    let fs = crate::mount(Arc::new(MemSource::new(image.to_vec())))
+        .map_err(|e| format!("mount: {e}"))?;
+    let (before, after) = (op.before(), op.after());
+    let mut wanted = vec![before.clone(), after.clone()];
+    if op.steps.iter().any(|s| matches!(s, Step::Rename(..))) {
+        let mut both = before.clone();
+        both.0.extend(after.0.clone());
+        wanted.push(both);
+    }
+    if op.name == "many-files"
+        && let Ok(many) = ops::find(&fs, "many")
+    {
+        let n = names(&fs, many).len();
+        let mut part = op.clone();
+        part.steps.truncate(n + 1);
+        wanted.push(part.after());
+    }
+    let mut found = Vec::new();
+    for tree in &wanted {
+        let wrong = ops::verify(&fs, tree, true, &[]);
+        if wrong.is_empty() {
+            return Ok(());
+        }
+        found.push(wrong.into_iter().take(4).collect::<Vec<_>>());
+    }
+    Err(format!("neither before nor after: {found:?}"))
+}
+
+fn cuts(blank: &[u8], op: &Op, mode: CutMode) -> CrashCuts {
+    let image = prepared(blank.to_vec(), op);
+    run_crash_cuts(
+        mode,
+        &mut || image.clone(),
+        &mut |device: Arc<dyn BlockTarget>| {
+            let fs = mount_writable(device, WriteOptions::default())?;
+            let r = op.run(&fs);
+            let _ = fs.writer().unwrap().close();
+            r
+        },
+        &mut |_, image| judge(op, image),
+    )
+    .unwrap()
+}
+
 #[test]
 fn the_standard_operations_survive_a_cut_anywhere() {
     for (kind, clusters) in [
@@ -177,42 +251,159 @@ fn the_standard_operations_survive_a_cut_anywhere() {
         (FatKind::Fat16, 6000),
         (FatKind::Fat32, 70_000),
     ] {
-        for op in ops::standard(512).into_iter().filter(|o| !o.heavy) {
-            let prepared = {
-                let (t, fs) = open(blank(kind, clusters));
-                op.prepare(&fs).unwrap();
-                fs.writer().unwrap().close().unwrap();
-                t.snapshot()
-            };
-            let before = op.before();
-            let after = op.after();
-            let report = run_crash_cuts(
-                CutMode::Fail,
-                &mut || prepared.clone(),
-                &mut |device: Arc<dyn BlockTarget>| {
-                    let fs = mount_writable(device, WriteOptions::default())?;
-                    let r = op.run(&fs);
-                    let _ = fs.writer().unwrap().close();
-                    r
-                },
-                &mut |cut, image| {
-                    let fs = crate::mount(Arc::new(MemSource::new(image.to_vec())))
-                        .map_err(|e| format!("mount: {e}"))?;
-                    let b = ops::verify(&fs, &before, false, &[]);
-                    let a = ops::verify(&fs, &after, false, &[]);
-                    // Before or after the operation; the bystander is always whole.
-                    if b.is_empty() || a.is_empty() {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "cut {cut}: neither before ({b:?}) nor after ({a:?})"
-                        ))
-                    }
-                },
-            )
-            .unwrap();
-            assert!(report.is_clean(), "{kind:?} {}: {report}", op.name);
+        let blank = blank(kind, clusters);
+        for op in ops::standard(cluster_size(&blank))
+            .into_iter()
+            .filter(|o| !o.heavy)
+        {
+            for mode in MODES {
+                let report = cuts(&blank, &op, mode);
+                assert!(report.is_clean(), "{kind:?} {} {mode:?}: {report}", op.name);
+            }
         }
+    }
+}
+
+/// A rename that cannot be rewritten in place, a case-only one and a folder
+/// move: the cuts the standard set does not reach.
+#[test]
+fn renames_that_move_entries_survive_a_cut_anywhere() {
+    let d = |len, seed| Data { len, seed };
+    let p = String::from;
+    let longer = "a much longer name that needs more entries.txt";
+    let op = |name, setup, steps| Op {
+        name,
+        setup,
+        steps,
+        heavy: false,
+    };
+    let list = [
+        op(
+            "rename-longer",
+            vec![Step::Create(p("short.txt"), d(3000, 1))],
+            vec![Step::Rename(p("short.txt"), p(longer))],
+        ),
+        op(
+            "move-folder",
+            vec![
+                Step::Folder(p("a")),
+                Step::Folder(p("b")),
+                Step::Folder(p("a/moves")),
+                Step::Create(p("a/moves/inside"), d(100, 2)),
+            ],
+            vec![Step::Rename(p("a/moves"), p("b/moves"))],
+        ),
+    ];
+    for kind in [FatKind::Fat16, FatKind::Fat32] {
+        let blank = blank(kind, if kind == FatKind::Fat16 { 6000 } else { 70_000 });
+        for op in &list {
+            for mode in MODES {
+                let report = cuts(&blank, op, mode);
+                assert!(report.is_clean(), "{kind:?} {} {mode:?}: {report}", op.name);
+            }
+        }
+    }
+}
+
+/// `create-large` and `many-files` on FAT16 and FAT32 (FAT12 cannot hold
+/// them). Run: `cargo test --release --lib heavy_ -- --ignored`.
+#[test]
+#[ignore = "minutes of work: run in release"]
+fn heavy_operations_survive_a_cut_anywhere() {
+    for (kind, spc, clusters) in [
+        (FatKind::Fat16, 8u32, 20_000u32),
+        (FatKind::Fat32, 1, 150_000),
+    ] {
+        let mut b = VolumeBuilder::new(kind);
+        b.sectors_per_cluster(spc).clusters(clusters);
+        let blank = b.build().image;
+        for op in ops::standard(cluster_size(&blank))
+            .into_iter()
+            .filter(|o| o.heavy)
+        {
+            for mode in MODES {
+                let at = std::time::Instant::now();
+                let report = cuts(&blank, &op, mode);
+                let took = at.elapsed();
+                writeln!(
+                    std::io::stdout(),
+                    "{kind:?} {} {mode:?}: {report} in {took:?}",
+                    op.name
+                )
+                .unwrap();
+                assert!(report.is_clean(), "{kind:?} {} {mode:?}: {report}", op.name);
+            }
+        }
+    }
+}
+
+/// FAT12 cannot hold the standard large folder; a smaller one of its own.
+#[test]
+fn a_fat12_folder_of_many_files_survives_cuts() {
+    let blank = blank(FatKind::Fat12, 2000);
+    let op = ops::many_files(300);
+    for mode in MODES {
+        let report = cuts(&blank, &op, mode);
+        assert!(report.is_clean(), "{mode:?}: {report}");
+    }
+}
+
+#[test]
+fn the_check_names_damage_and_leftovers() {
+    for kind in KINDS {
+        let (t, fs) = open(standard(kind).image);
+        let w = fs.writer().unwrap();
+        let go = &mut |_| std::ops::ControlFlow::Continue(());
+        let data = Data { len: 9000, seed: 4 };
+        w.create_file(
+            fs.root(),
+            "checked file.bin",
+            &mut data.reader(),
+            data.len,
+            &NewTimes::default(),
+            go,
+        )
+        .unwrap();
+        // Mounted: the dirty marks are the writer's own.
+        let report = w.check().unwrap();
+        assert!(report.is_clean(), "{kind:?}: {report:?}");
+        assert!(report.checked > 1);
+        let dirty = report_of(&t.snapshot());
+        assert!(!dirty.is_clean() || kind == FatKind::Fat12, "{kind:?}");
+        assert!(dirty.is_crash_safe(), "{kind:?}: {dirty:?}");
+        w.close().unwrap();
+        let clean = t.snapshot();
+        assert!(report_of(&clean).is_clean(), "{kind:?}");
+
+        let geo = crate::boot::parse(&clean[..512]).unwrap();
+        let reader = crate::mount(Arc::new(MemSource::new(clean.clone()))).unwrap();
+        let node = reader
+            .lookup(reader.root(), "checked file.bin")
+            .unwrap()
+            .unwrap();
+        let entry = usize::try_from(node.0).unwrap();
+        // A size past the chain.
+        let mut bad = clean.clone();
+        bad[entry + 28..entry + 32].copy_from_slice(&1_000_000u32.to_le_bytes());
+        assert!(!report_of(&bad).is_crash_safe(), "{kind:?} size");
+        // A first cluster outside the volume, and one in another's chain.
+        let mut bad = clean.clone();
+        bad[entry + 26..entry + 28].copy_from_slice(&1u16.to_le_bytes());
+        assert!(!report_of(&bad).is_crash_safe(), "{kind:?} cluster 1");
+        // Hostile: every FAT byte set, so every chain runs wild.
+        let mut bad = clean.clone();
+        let at = usize::try_from(geo.fat_offset).unwrap();
+        let len = usize::try_from(geo.fat_bytes).unwrap();
+        bad[at + 6..at + len].fill(0x02);
+        assert!(!report_of(&bad).is_crash_safe(), "{kind:?} fat");
+        // A wrong copy alone is a leftover.
+        let mut bad = clean.clone();
+        bad[usize::try_from(geo.fat_offset + geo.fat_len).unwrap() + 20] ^= 0xFF;
+        let report = report_of(&bad);
+        assert!(
+            !report.is_clean() && report.is_crash_safe(),
+            "{kind:?} copy"
+        );
     }
 }
 
@@ -224,7 +415,6 @@ fn the_standard_operations_survive_a_cut_anywhere() {
 #[ignore = "writes images for the outside checkers"]
 fn outside_images() {
     use atlas_fs_core::io::file::FileTarget;
-    use atlas_fs_core::testkit::ops::{Op, Step};
     let dir = std::env::var("ATLAS_FAT_OUTSIDE_DIR").expect("ATLAS_FAT_OUTSIDE_DIR");
     let d = |len: u64, seed: u64| Data { len, seed };
     let p = String::from;

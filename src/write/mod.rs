@@ -23,6 +23,7 @@
 //! gives the file a new id; the id of a renamed file is looked up again by
 //! name.
 
+mod check;
 mod dirs;
 pub mod names;
 #[cfg(test)]
@@ -32,10 +33,13 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+pub use check::check;
+
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, IoContext, Location, Result};
 use atlas_fs_core::fs::{
-    AllocationMap, Allowed, DirStream, Extent, FileAttributes, FileSystem, FileSystemWrite,
-    Metadata, NewTimes, NodeId, SetTimes, Stream, Timestamp, VolumeInfo, WriteSupport,
+    AllocationMap, Allowed, CheckReport, DirStream, Extent, FileAttributes, FileSystem,
+    FileSystemWrite, Metadata, NewTimes, NodeId, SetTimes, Stream, Timestamp, VolumeInfo,
+    WriteSupport,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 
@@ -275,7 +279,7 @@ fn fs_info_offset(source: &dyn BlockSource, geo: &Geometry) -> Result<Option<u64
     let mut s = [0u8; 512];
     source.read_at(at, &mut s)?;
     let word = |o: usize| {
-        s.get(o..o + 4)
+        s.get(o..o.saturating_add(4))
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
             .map_or(0, u32::from_le_bytes)
     };
@@ -290,6 +294,10 @@ impl FatWrite {
 
     fn cluster_size(&self) -> u64 {
         u64::from(self.geo.cluster_size)
+    }
+
+    fn cluster_bytes(&self) -> usize {
+        usize::try_from(self.geo.cluster_size).unwrap_or(0)
     }
 
     fn fat32(&self) -> bool {
@@ -316,9 +324,11 @@ impl FatWrite {
             self.geo.fats
         };
         for copy in 0..copies {
-            let base = self.geo.fat_offset + u64::from(copy) * self.geo.fat_len;
+            let base = u64::from(copy)
+                .saturating_mul(self.geo.fat_len)
+                .saturating_add(self.geo.fat_offset);
             for (pos, bytes) in spans {
-                self.write(base + pos, bytes)?;
+                self.write(base.saturating_add(*pos), bytes)?;
             }
         }
         Ok(())
@@ -338,18 +348,18 @@ impl FatWrite {
         }
         let mut sector = [0u8; boot::BOOT_LEN];
         self.target.read_at(0, &mut sector)?;
-        if let Some(at) = state_byte_offset(&self.geo, &sector) {
-            if let Some(&b) = sector.get(at) {
-                let new = if dirty { b | 1 } else { b & !1 };
-                if new != b {
-                    self.write(at as u64, &[new])?;
-                }
+        if let Some(at) = state_byte_offset(&self.geo, &sector)
+            && let Some(&b) = sector.get(at)
+        {
+            let new = if dirty { b | 1 } else { b & !1 };
+            if new != b {
+                self.write(at as u64, &[new])?;
             }
         }
-        if let Some(info) = self.fs_info {
-            if dirty {
-                self.write(info + 488, &0xFFFF_FFFFu32.to_le_bytes())?;
-            }
+        if let Some(info) = self.fs_info
+            && dirty
+        {
+            self.write(info.saturating_add(488), &0xFFFF_FFFFu32.to_le_bytes())?;
         }
         Ok(())
     }
@@ -362,7 +372,10 @@ impl FatWrite {
 
     /// The clusters of the chain from `first`, up to the most a folder holds.
     fn walk_chain(&self, first: u32) -> Result<Vec<u32>> {
-        let most = (2u64 << 20) / self.cluster_size() + 1;
+        let most = (2u64 << 20)
+            .checked_div(self.cluster_size())
+            .unwrap_or(0)
+            .saturating_add(1);
         let mut out = Vec::new();
         let mut cur = first;
         loop {
@@ -393,7 +406,6 @@ impl FatWrite {
             let mut bytes = vec![0u8; usize::try_from(self.geo.root_bytes).unwrap_or(0)];
             self.target.read_at(self.geo.root_offset, &mut bytes)?;
             Dir::new(
-                0,
                 Vec::new(),
                 bytes,
                 vec![(self.geo.root_offset, self.geo.root_bytes)],
@@ -410,24 +422,26 @@ impl FatWrite {
                     )
                 })?;
                 match runs.last_mut() {
-                    Some((d, l)) if *d + *l == disk => *l += self.cluster_size(),
+                    Some((d, l)) if d.checked_add(*l) == Some(disk) => {
+                        *l = l.saturating_add(self.cluster_size());
+                    }
                     _ => runs.push((disk, self.cluster_size())),
                 }
             }
-            let total: u64 = runs.iter().map(|r| r.1).sum();
+            let total = runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.1));
             let mut bytes = vec![0u8; usize::try_from(total).unwrap_or(0)];
             let mut at = 0usize;
             for &(disk, len) in &runs {
                 let len = usize::try_from(len).unwrap_or(0);
-                if let Some(dst) = bytes.get_mut(at..at + len) {
+                if let Some(dst) = bytes.get_mut(at..at.saturating_add(len)) {
                     self.target.read_at(disk, dst)?;
                 }
-                at += len;
+                at = at.saturating_add(len);
             }
             for &c in &clusters {
                 st.owners.insert(c, key);
             }
-            Dir::new(key, clusters, bytes, runs, true)
+            Dir::new(clusters, bytes, runs, true)
         };
         st.dirs.insert(key, dir);
         Ok(())
@@ -443,14 +457,15 @@ impl FatWrite {
     /// The folder (its key) whose bytes hold the volume offset `off`.
     fn owner_of(&self, st: &mut State, off: u64) -> Result<u32> {
         if !self.fat32()
-            && off >= self.geo.root_offset
-            && off < self.geo.root_offset + self.geo.root_bytes
+            && off
+                .checked_sub(self.geo.root_offset)
+                .is_some_and(|within| within < self.geo.root_bytes)
         {
             return Ok(0);
         }
         let cluster_at = |off: u64| -> Option<u32> {
             let rel = off.checked_sub(self.geo.data_offset)?;
-            u32::try_from(rel / self.cluster_size())
+            u32::try_from(rel.checked_div(self.cluster_size())?)
                 .ok()?
                 .checked_add(2)
         };
@@ -463,7 +478,7 @@ impl FatWrite {
         let mut queue = vec![0u32];
         let mut seen = 0usize;
         while let Some(key) = queue.pop() {
-            seen += 1;
+            seen = seen.saturating_add(1);
             if seen > 1 << 20 {
                 break;
             }
@@ -474,13 +489,12 @@ impl FatWrite {
                     let Some(slot) = dir.slot(item.short) else {
                         continue;
                     };
-                    if let Some(e) = ShortEntry::parse(slot, self.geo.kind) {
-                        if e.is_dir()
-                            && e.first_cluster >= 2
-                            && !st.owners.contains_key(&e.first_cluster)
-                        {
-                            queue.push(e.first_cluster);
-                        }
+                    if let Some(e) = ShortEntry::parse(slot, self.geo.kind)
+                        && e.is_dir()
+                        && e.first_cluster >= 2
+                        && !st.owners.contains_key(&e.first_cluster)
+                    {
+                        queue.push(e.first_cluster);
                     }
                 }
             }
@@ -542,7 +556,7 @@ impl FatWrite {
         let mut runs = self.table.free_runs(st.hint, last, n)?;
         let got: u64 = runs.iter().map(|r| u64::from(r.1)).sum();
         if got < n {
-            let more = self.table.free_runs(2, st.hint, n - got)?;
+            let more = self.table.free_runs(2, st.hint, n.saturating_sub(got))?;
             runs.extend(more);
         }
         let mut clusters: Vec<u32> = Vec::new();
@@ -560,15 +574,31 @@ impl FatWrite {
                 what: "volume full",
             });
         }
-        let mut edits: Vec<(u32, u32)> = clusters.windows(2).map(|w| (w[0], w[1])).collect();
-        edits.push((clusters[clusters.len() - 1], self.eoc()));
+        let Some(&end) = clusters.last() else {
+            return Ok(clusters);
+        };
+        let mut edits: Vec<(u32, u32)> = clusters
+            .iter()
+            .zip(clusters.iter().skip(1))
+            .map(|(&a, &b)| (a, b))
+            .collect();
+        edits.push((end, self.eoc()));
         self.edit_fat(&edits)?;
-        st.free -= n;
-        st.hint = clusters[clusters.len() - 1].saturating_add(1);
+        st.free = st.free.saturating_sub(n);
+        st.hint = end.saturating_add(1);
         if st.hint > self.geo.last_cluster() {
             st.hint = 2;
         }
         Ok(clusters)
+    }
+
+    /// One free cluster, marked as the end of its own chain.
+    fn alloc_one(&self, st: &mut State) -> Result<u32> {
+        self.alloc(st, 1)?.first().copied().ok_or(Error::NoSpace {
+            needed: self.cluster_size(),
+            free: 0,
+            what: "volume full",
+        })
     }
 
     /// Frees the chain from `first` (the whole of it, or what of it is sound).
@@ -588,7 +618,7 @@ impl FatWrite {
             return Ok(());
         }
         self.edit_fat(&edits)?;
-        st.free += edits.len() as u64;
+        st.free = st.free.saturating_add(edits.len() as u64);
         st.hint = st.hint.min(first).max(2);
         Ok(())
     }
@@ -611,26 +641,26 @@ impl FatWrite {
         len: u64,
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<()> {
-        let cs = self.cluster_size();
-        let mut buf = vec![0u8; CHUNK];
+        let cs = self.cluster_bytes().max(1);
+        // Clusters written in one go.
+        let most = CHUNK.checked_div(cs).unwrap_or(1).max(1);
+        let mut buf = vec![0u8; most.saturating_mul(cs)];
         let mut done = 0u64;
-        let mut i = 0usize;
-        while i < clusters.len() {
+        let mut rest = clusters;
+        while let Some(&head) = rest.first() {
             // A run of clusters that follow each other on the volume.
-            let mut j = i + 1;
-            while j < clusters.len()
-                && (j - i) * (cs as usize) < CHUNK
-                && clusters[j] == clusters[j - 1] + 1
-            {
-                j += 1;
-            }
-            let span = ((j - i) as u64) * cs;
-            let want = span.min(len.saturating_sub(done));
-            let piece = buf
-                .get_mut(..usize::try_from(span).unwrap_or(0))
-                .unwrap_or(&mut []);
-            let take = usize::try_from(want).unwrap_or(0);
-            let (filled, zero) = piece.split_at_mut(take.min(piece.len()));
+            let run = rest
+                .iter()
+                .zip(rest.iter().skip(1))
+                .take(most.saturating_sub(1))
+                .take_while(|&(&a, &b)| a.checked_add(1) == Some(b))
+                .count()
+                .saturating_add(1);
+            let span = run.saturating_mul(cs);
+            let want = (span as u64).min(len.saturating_sub(done));
+            let piece = buf.get_mut(..span).unwrap_or(&mut []);
+            let take = usize::try_from(want).unwrap_or(0).min(piece.len());
+            let (filled, zero) = piece.split_at_mut(take);
             data.read_exact(filled).map_err(|e| {
                 Error::io(
                     IoContext::Read {
@@ -641,12 +671,12 @@ impl FatWrite {
                 )
             })?;
             zero.fill(0);
-            self.write(self.offset_of(clusters[i])?, piece)?;
-            done += want;
+            self.write(self.offset_of(head)?, piece)?;
+            done = done.saturating_add(want);
             if progress(done).is_break() {
                 return Err(Error::Cancelled);
             }
-            i = j;
+            rest = rest.get(run..).unwrap_or(&[]);
         }
         Ok(())
     }
@@ -692,16 +722,24 @@ impl FatWrite {
     /// Writes slots `start..start + count` of a folder to the volume; the
     /// last slot (the 8.3 entry) goes in the last write.
     fn write_slots(&self, dir: &Dir, start: usize, count: usize) -> Result<()> {
-        let pieces = dir.pieces(start * ENTRY_LEN, count * ENTRY_LEN);
+        let pieces = dir.pieces(
+            start.saturating_mul(ENTRY_LEN),
+            count.saturating_mul(ENTRY_LEN),
+        );
         let sector = u64::from(self.geo.bytes_per_sector);
-        let n = pieces.len();
+        let last = pieces.len().checked_sub(1);
         for (k, (disk, range)) in pieces.into_iter().enumerate() {
-            let bytes = dir.bytes.get(range.clone()).unwrap_or(&[]);
-            if k + 1 == n && bytes.len() > ENTRY_LEN {
-                let last_at = disk + (bytes.len() - ENTRY_LEN) as u64;
-                let boundary = last_at / sector * sector;
-                if boundary > disk {
-                    let cut = usize::try_from(boundary - disk).unwrap_or(0);
+            let bytes = dir.bytes.get(range).unwrap_or(&[]);
+            if Some(k) == last && bytes.len() > ENTRY_LEN {
+                // The sector that holds the 8.3 entry goes last.
+                let lead = bytes.len().saturating_sub(ENTRY_LEN) as u64;
+                let boundary = disk
+                    .saturating_add(lead)
+                    .checked_div(sector)
+                    .unwrap_or(0)
+                    .saturating_mul(sector);
+                let cut = usize::try_from(boundary.saturating_sub(disk)).unwrap_or(0);
+                if cut > 0 {
                     self.write(disk, bytes.get(..cut).unwrap_or(&[]))?;
                     self.write(boundary, bytes.get(cut..).unwrap_or(&[]))?;
                     continue;
@@ -710,6 +748,16 @@ impl FatWrite {
             self.write(disk, bytes)?;
         }
         Ok(())
+    }
+
+    /// True when the slots `first..=last` lie side by side in one sector, so
+    /// that one write changes them all or none.
+    fn in_one_sector(&self, dir: &Dir, first: usize, last: usize) -> bool {
+        let sector = u64::from(self.geo.bytes_per_sector);
+        let span = last.saturating_sub(first).saturating_mul(ENTRY_LEN) as u64;
+        matches!((dir.slot_offset(first), dir.slot_offset(last)),
+            (Some(a), Some(b)) if a.checked_div(sector) == b.checked_div(sector)
+                && b.checked_sub(a) == Some(span))
     }
 
     /// Adds a cluster to a folder: the cluster is marked and zeroed before the
@@ -723,16 +771,16 @@ impl FatWrite {
             });
         }
         let cap = st.dirs.get(&key).map_or(0, Dir::capacity);
-        if cap + (self.cluster_size() as usize) / ENTRY_LEN > MAX_ENTRIES {
+        if cap.saturating_add(self.cluster_bytes() / ENTRY_LEN) > MAX_ENTRIES {
             return Err(Error::NoSpace {
                 needed: 1,
                 free: 0,
                 what: "folder full",
             });
         }
-        let new = self.alloc(st, 1)?[0];
+        let new = self.alloc_one(st)?;
         let disk = self.offset_of(new)?;
-        self.write(disk, &vec![0u8; self.cluster_size() as usize])?;
+        self.write(disk, &vec![0u8; self.cluster_bytes()])?;
         let last = st
             .dirs
             .get(&key)
@@ -767,7 +815,7 @@ impl FatWrite {
                 node: u64::from(key),
             })?;
             if let Some(s) = dir.find_free(n) {
-                if s + n > MAX_ENTRIES {
+                if s.saturating_add(n) > MAX_ENTRIES {
                     return Err(Error::NoSpace {
                         needed: 1,
                         free: 0,
@@ -784,18 +832,20 @@ impl FatWrite {
         dir.put(start, &set);
         self.write_slots(dir, start, n)?;
         let name = long_or_short(p);
+        let past = start.saturating_add(n);
+        let short_slot = past.saturating_sub(1);
         dir.items.insert(
             fold(&name),
             dirs::Item {
                 first: start,
-                short: start + n - 1,
+                short: short_slot,
             },
         );
         dir.aliases.insert(p.short);
-        if dir.hint >= start && dir.hint < start + n {
-            dir.hint = start + n;
+        if dir.hint >= start && dir.hint < past {
+            dir.hint = past;
         }
-        Ok(start + n - 1)
+        Ok(short_slot)
     }
 
     /// Checks a new name against a folder and plans its entries.
@@ -823,26 +873,22 @@ impl FatWrite {
         let raw = dir
             .slot(short_slot)
             .and_then(|s| <[u8; 11]>::try_from(s.get(..11)?).ok());
-        let sector = u64::from(self.geo.bytes_per_sector);
-        let one_sector = {
-            let lo = dir.slot_offset(first);
-            let hi = dir.slot_offset(short_slot);
-            matches!((lo, hi), (Some(a), Some(b)) if a / sector == b / sector && b >= a && b - a == ((short_slot - first) * ENTRY_LEN) as u64)
-        };
+        let one_sector = self.in_one_sector(dir, first, short_slot);
         for s in first..=short_slot {
-            if let Some(b) = dir.bytes.get_mut(s * ENTRY_LEN) {
+            if let Some(b) = dir.bytes.get_mut(s.saturating_mul(ENTRY_LEN)) {
                 *b = 0xE5;
             }
         }
+        let long = short_slot.saturating_sub(first);
         if one_sector {
-            self.write_slots(dir, first, short_slot - first + 1)?;
+            self.write_slots(dir, first, long.saturating_add(1))?;
         } else {
             let at = dir
                 .slot_offset(short_slot)
                 .ok_or(Error::NotFound { node: 0 })?;
             self.write(at, &[0xE5])?;
-            if first < short_slot {
-                self.write_slots(dir, first, short_slot - first)?;
+            if long > 0 {
+                self.write_slots(dir, first, long)?;
             }
         }
         dir.items.retain(|_, it| it.short != short_slot);
@@ -1002,8 +1048,7 @@ impl FileSystemWrite for FatWrite {
             self.stamp(times.created),
             self.stamp(times.modified.or(times.created)),
         );
-        let cluster = self.alloc(st, 1)?[0];
-        let cs = self.cluster_size() as usize;
+        let cluster = self.alloc_one(st)?;
         let dot = |name: &[u8; 11], first: u32| {
             let p = Planned {
                 long: None,
@@ -1012,9 +1057,11 @@ impl FileSystemWrite for FatWrite {
             };
             self.entry_bytes(&p, ATTR_DIRECTORY, first, 0, created, modified)
         };
-        let mut block = vec![0u8; cs];
-        block[..ENTRY_LEN].copy_from_slice(&dot(b".          ", cluster));
-        block[ENTRY_LEN..2 * ENTRY_LEN].copy_from_slice(&dot(b"..         ", pkey));
+        let mut block = vec![0u8; self.cluster_bytes()];
+        let dots = [dot(b".          ", cluster), dot(b"..         ", pkey)];
+        for (to, from) in block.as_chunks_mut::<ENTRY_LEN>().0.iter_mut().zip(dots) {
+            *to = from;
+        }
         let result = (|| {
             self.write(self.offset_of(cluster)?, &block)?;
             let entry = self.entry_bytes(&planned, ATTR_DIRECTORY, cluster, 0, created, modified);
@@ -1188,16 +1235,14 @@ impl FileSystemWrite for FatWrite {
         let mut bytes = self.entry_in(st, key, slot)?;
         bytes[..11].copy_from_slice(&planned.short);
         bytes[12] = planned.nt_case;
-        let sector = u64::from(self.geo.bytes_per_sector);
         let n = slots_for(&planned);
-        let old_n = slot - item.first + 1;
+        let old_n = slot.saturating_sub(item.first).saturating_add(1);
         let in_place = same_dir
             && n == old_n
-            && {
-                let dir = st.dirs.get(&key).ok_or(Error::NotFound { node: 0 })?;
-                matches!((dir.slot_offset(item.first), dir.slot_offset(slot)),
-                (Some(a), Some(b)) if a / sector == b / sector && b - a == ((n - 1) * ENTRY_LEN) as u64)
-            };
+            && st
+                .dirs
+                .get(&key)
+                .is_some_and(|dir| self.in_one_sector(dir, item.first, slot));
         if in_place {
             let mut set: Vec<[u8; ENTRY_LEN]> = planned
                 .long
@@ -1223,11 +1268,13 @@ impl FileSystemWrite for FatWrite {
         // New entries first, the folder's `..` next, the old entries last.
         self.add_entry(st, nkey, &planned, bytes)?;
         if entry.is_dir() && !same_dir {
-            let disk = self.offset_of(entry.first_cluster)?;
+            let second = self
+                .offset_of(entry.first_cluster)?
+                .saturating_add(ENTRY_LEN as u64);
             let mut dd = [0u8; ENTRY_LEN];
-            self.target.read_at(disk + ENTRY_LEN as u64, &mut dd)?;
+            self.target.read_at(second, &mut dd)?;
             self.set_first(&mut dd, nkey);
-            self.write(disk + ENTRY_LEN as u64, &dd)?;
+            self.write(second, &dd)?;
             st.dirs.remove(&entry.first_cluster);
         }
         self.delete_set(st, key, item.first, slot)?;
@@ -1317,6 +1364,13 @@ impl FileSystemWrite for FatWrite {
         self.write_entry(st, key, slot, e)
     }
 
+    fn check(&self) -> Result<CheckReport> {
+        // Held so that no write moves the volume under the check.
+        let st = self.lock();
+        let source: Arc<dyn BlockSource> = self.target.clone();
+        check::run(source, !st.closed)
+    }
+
     fn close(&self) -> Result<()> {
         let mut st = self.lock();
         if st.closed {
@@ -1335,7 +1389,7 @@ impl FileSystemWrite for FatWrite {
             let mut v = [0u8; 8];
             v[..4].copy_from_slice(&u32::try_from(free).unwrap_or(u32::MAX).to_le_bytes());
             v[4..].copy_from_slice(&next.unwrap_or(0xFFFF_FFFF).to_le_bytes());
-            self.write(info + 488, &v)?;
+            self.write(info.saturating_add(488), &v)?;
         }
         self.target.flush()?;
         self.set_dirty(false)?;

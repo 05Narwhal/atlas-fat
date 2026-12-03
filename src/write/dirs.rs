@@ -22,8 +22,6 @@ pub struct Item {
 
 /// A folder: `bytes` is the whole of it, `runs` says where on the volume.
 pub struct Dir {
-    /// The folder's first cluster; 0 for the root.
-    pub key: u32,
     /// The clusters of its chain, in order (empty for a fixed FAT12/16 root).
     pub clusters: Vec<u32>,
     /// Its bytes.
@@ -48,15 +46,8 @@ pub fn fold(name: &str) -> String {
 
 impl Dir {
     /// A folder from its bytes and layout, indexed.
-    pub fn new(
-        key: u32,
-        clusters: Vec<u32>,
-        bytes: Vec<u8>,
-        runs: Vec<(u64, u64)>,
-        fat32: bool,
-    ) -> Self {
+    pub fn new(clusters: Vec<u32>, bytes: Vec<u8>, runs: Vec<(u64, u64)>, fat32: bool) -> Self {
         let mut dir = Self {
-            key,
             clusters,
             bytes,
             runs,
@@ -109,12 +100,11 @@ impl Dir {
                         <[u8; 11]>::try_from(slot.get(..11).unwrap_or(&[0; 11])).unwrap_or([0; 11]);
                     name.clear();
                     let long = lfn.name_into(&raw, &mut name);
-                    if !long {
-                        if let Some(entry) =
+                    if !long
+                        && let Some(entry) =
                             crate::dir::ShortEntry::parse(slot, crate::boot::FatKind::Fat16)
-                        {
-                            entry.short_name_into(&mut name);
-                        }
+                    {
+                        entry.short_name_into(&mut name);
                     }
                     let first = if long { run.unwrap_or(i) } else { i };
                     if !name.is_empty() {
@@ -129,39 +119,44 @@ impl Dir {
         self.hint = first_hole.unwrap_or(self.end);
     }
 
+    /// True when `slot` holds a deleted entry.
+    fn is_hole(&self, slot: usize) -> bool {
+        self.slot(slot).is_some_and(|s| s.first() == Some(&0xE5))
+    }
+
     /// The first slot of a run of `n` free slots, in the folder as it is, or
     /// `None` when it has to grow.
     pub fn find_free(&self, n: usize) -> Option<usize> {
         let mut run = 0usize;
         let mut i = self.hint.min(self.end);
         // Step back over holes just below the hint so a run can start there.
-        while i > 0 && self.slot(i - 1).is_some_and(|s| s.first() == Some(&0xE5)) {
-            i -= 1;
+        while i > 0 && self.is_hole(i.saturating_sub(1)) {
+            i = i.saturating_sub(1);
         }
         while i < self.end {
-            if self.slot(i).is_some_and(|s| s.first() == Some(&0xE5)) {
-                run += 1;
+            if self.is_hole(i) {
+                run = run.saturating_add(1);
                 if run == n {
-                    return Some(i + 1 - n);
+                    return i.saturating_add(1).checked_sub(n);
                 }
             } else {
                 run = 0;
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
-        let start = self.end - run;
-        (start + n <= self.capacity()).then_some(start)
+        let start = self.end.saturating_sub(run);
+        (start.saturating_add(n) <= self.capacity()).then_some(start)
     }
 
     /// Puts `entries` into the slots from `start` (in memory only).
     pub fn put(&mut self, start: usize, entries: &[[u8; ENTRY_LEN]]) {
-        for (k, e) in entries.iter().enumerate() {
-            let at = (start + k) * ENTRY_LEN;
-            if let Some(dst) = self.bytes.get_mut(at..at + ENTRY_LEN) {
-                dst.copy_from_slice(e);
+        let from = start.saturating_mul(ENTRY_LEN);
+        if let Some(dst) = self.bytes.get_mut(from..) {
+            for (to, e) in dst.as_chunks_mut::<ENTRY_LEN>().0.iter_mut().zip(entries) {
+                *to = *e;
             }
         }
-        self.end = self.end.max(start + entries.len());
+        self.end = self.end.max(start.saturating_add(entries.len()));
     }
 
     /// The pieces of the volume that hold the bytes `at..at + len`, as
@@ -169,13 +164,17 @@ impl Dir {
     pub fn pieces(&self, at: usize, len: usize) -> Vec<(u64, std::ops::Range<usize>)> {
         let mut out = Vec::new();
         let mut base = 0u64;
-        let (want_lo, want_hi) = (at as u64, (at + len) as u64);
+        let want_lo = at as u64;
+        let want_hi = want_lo.saturating_add(len as u64);
         for &(disk, run_len) in &self.runs {
-            let (lo, hi) = (base.max(want_lo), (base + run_len).min(want_hi));
-            if lo < hi {
-                out.push((disk + (lo - base), (lo as usize)..(hi as usize)));
+            let end = base.saturating_add(run_len);
+            let (lo, hi) = (base.max(want_lo), end.min(want_hi));
+            if lo < hi
+                && let (Ok(from), Ok(to)) = (usize::try_from(lo), usize::try_from(hi))
+            {
+                out.push((disk.saturating_add(lo.saturating_sub(base)), from..to));
             }
-            base += run_len;
+            base = end;
         }
         out
     }
@@ -184,19 +183,20 @@ impl Dir {
     pub fn slot_at(&self, off: u64) -> Option<usize> {
         let mut base = 0u64;
         for &(disk, run_len) in &self.runs {
-            if off >= disk && off < disk + run_len {
-                let within = base + (off - disk);
-                return usize::try_from(within / ENTRY_LEN as u64).ok();
+            if let Some(within) = off.checked_sub(disk)
+                && within < run_len
+            {
+                return usize::try_from(base.saturating_add(within).checked_div(ENTRY_LEN as u64)?)
+                    .ok();
             }
-            base += run_len;
+            base = base.saturating_add(run_len);
         }
         None
     }
 
     /// The volume offset of `slot`.
     pub fn slot_offset(&self, slot: usize) -> Option<u64> {
-        let at = (slot as u64) * ENTRY_LEN as u64;
-        self.pieces(usize::try_from(at).ok()?, ENTRY_LEN)
+        self.pieces(slot.checked_mul(ENTRY_LEN)?, ENTRY_LEN)
             .first()
             .map(|p| p.0)
     }
@@ -207,10 +207,11 @@ impl Dir {
         for &(cluster, disk) in added {
             self.clusters.push(cluster);
             match self.runs.last_mut() {
-                Some((d, l)) if *d + *l == disk => *l += size,
+                Some((d, l)) if d.checked_add(*l) == Some(disk) => *l = l.saturating_add(size),
                 _ => self.runs.push((disk, size)),
             }
-            self.bytes.resize(self.bytes.len() + size as usize, 0);
+            let grown = usize::try_from(size).unwrap_or(0);
+            self.bytes.resize(self.bytes.len().saturating_add(grown), 0);
         }
     }
 }

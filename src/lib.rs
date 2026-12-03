@@ -169,11 +169,6 @@ impl Fat {
         fat
     }
 
-    /// The table, shared with the writer.
-    pub(crate) fn table(&self) -> &Arc<FatTable> {
-        &self.table
-    }
-
     /// The short entry at `node`, as [`Fat::entry_at`] checks it.
     pub(crate) fn short_entry(&self, node: NodeId) -> Result<ShortEntry> {
         self.entry_at(node)

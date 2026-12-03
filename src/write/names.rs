@@ -118,7 +118,7 @@ fn fits_83(name: &str) -> Option<([u8; 11], u8)> {
     let dot = name.rfind('.');
     let (base, ext) = match dot {
         Some(0) => return None,
-        Some(i) => (name.get(..i)?, name.get(i + 1..)?),
+        Some(i) => (name.get(..i)?, name.get(i.saturating_add(1)..)?),
         None => (name, ""),
     };
     if base.is_empty() || base.chars().count() > 8 || ext.chars().count() > 3 {
@@ -153,7 +153,7 @@ fn fits_83(name: &str) -> Option<([u8; 11], u8)> {
                 }
                 byte
             };
-            *out.get_mut(offset + i)? = byte;
+            *out.get_mut(offset.saturating_add(i))? = byte;
         }
     }
     if out.first() == Some(&0xE5) {
@@ -202,20 +202,20 @@ pub fn plan(name: &str, taken: &mut dyn FnMut(&[u8; 11]) -> bool) -> Result<Plan
     }
     // Mixed case (`MiXed.Txt`): Windows keeps the long name and uses the name
     // in upper case as the alias, with no number.
-    if let Some((short, _)) = fits_83(&name.to_uppercase()) {
-        if !taken(&short) {
-            return Ok(Planned {
-                long: Some(units),
-                short,
-                nt_case: 0,
-            });
-        }
+    if let Some((short, _)) = fits_83(&name.to_uppercase())
+        && !taken(&short)
+    {
+        return Ok(Planned {
+            long: Some(units),
+            short,
+            nt_case: 0,
+        });
     }
     // The alias: spaces and dots dropped, odd characters `_`, upper case.
     let (base, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (
             name.get(..i).unwrap_or(name),
-            name.get(i + 1..).unwrap_or(""),
+            name.get(i.saturating_add(1)..).unwrap_or(""),
         ),
         _ => (name, ""),
     };
@@ -243,22 +243,18 @@ pub fn plan(name: &str, taken: &mut dyn FnMut(&[u8; 11]) -> bool) -> Result<Plan
     let build = |stem: &[u8], tail: &[u8]| -> [u8; 11] {
         let mut out = [b' '; 11];
         let room = 8usize.saturating_sub(tail.len());
-        let mut at = 0usize;
-        for &b in stem.iter().take(room).chain(tail) {
-            if let Some(slot) = out.get_mut(at) {
-                *slot = b;
-            }
-            at += 1;
+        for (slot, &b) in out.iter_mut().zip(stem.iter().take(room).chain(tail)) {
+            *slot = b;
         }
         for (i, &b) in ext_bytes.iter().enumerate() {
-            if let Some(slot) = out.get_mut(8 + i) {
+            if let Some(slot) = out.get_mut(8usize.saturating_add(i)) {
                 *slot = b;
             }
         }
-        if out.first() == Some(&0xE5) {
-            if let Some(slot) = out.first_mut() {
-                *slot = 0x05;
-            }
+        if out.first() == Some(&0xE5)
+            && let Some(slot) = out.first_mut()
+        {
+            *slot = 0x05;
         }
         out
     };
@@ -325,14 +321,15 @@ pub fn lfn_entries(units: &[u16], short: &[u8; 11]) -> Vec<[u8; ENTRY_LEN]> {
         if let Some(b) = e.get_mut(13) {
             *b = sum;
         }
-        let first = (ordinal - 1) * PER_ENTRY;
+        let first = ordinal.saturating_sub(1).saturating_mul(PER_ENTRY);
         for (k, &at) in LFN_OFFSETS.iter().enumerate() {
-            let unit = match units.get(first + k) {
+            let at_unit = first.saturating_add(k);
+            let unit = match units.get(at_unit) {
                 Some(&u) => u,
-                None if units.len() == first + k => 0,
+                None if units.len() == at_unit => 0,
                 None => 0xFFFF,
             };
-            if let Some(dst) = e.get_mut(at..at + 2) {
+            if let Some(dst) = e.get_mut(at..at.saturating_add(2)) {
                 dst.copy_from_slice(&unit.to_le_bytes());
             }
         }
@@ -346,7 +343,7 @@ pub fn slots_for(planned: &Planned) -> usize {
     planned
         .long
         .as_ref()
-        .map_or(1, |u| u.len().div_ceil(PER_ENTRY) + 1)
+        .map_or(1, |u| u.len().div_ceil(PER_ENTRY).saturating_add(1))
 }
 
 #[cfg(test)]
