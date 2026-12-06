@@ -406,6 +406,17 @@ impl FatWrite {
         Ok(())
     }
 
+    /// A write after [`FileSystemWrite::close`] (the app closes a volume that has been quiet for
+    /// a while and keeps writing on): the volume is marked not cleanly unmounted again before
+    /// anything is written, as at the mount.
+    fn reopen(&self, st: &mut State) -> Result<()> {
+        if st.closed {
+            self.set_dirty(true)?;
+            st.closed = false;
+        }
+        Ok(())
+    }
+
     // ---- folders ----
 
     fn first_cluster_of(&self, key: u32) -> u32 {
@@ -1076,6 +1087,7 @@ impl FileSystemWrite for FatWrite {
 
     fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         let pkey = self.dir_key(parent)?;
         self.load_dir(st, pkey)?;
@@ -1137,6 +1149,7 @@ impl FileSystemWrite for FatWrite {
             what: "file over 4 GiB",
         })?;
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         let pkey = self.dir_key(parent)?;
         self.load_dir(st, pkey)?;
@@ -1186,6 +1199,7 @@ impl FileSystemWrite for FatWrite {
             what: "file over 4 GiB",
         })?;
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         let (key, slot, entry) = self.locate(st, node)?;
         if entry.is_dir() {
@@ -1218,6 +1232,7 @@ impl FileSystemWrite for FatWrite {
 
     fn rename(&self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         let (key, slot, entry) = self.locate(st, node)?;
         let nkey = self.dir_key(new_parent)?;
@@ -1326,6 +1341,7 @@ impl FileSystemWrite for FatWrite {
 
     fn remove(&self, node: NodeId) -> Result<()> {
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         if node.0 == self.reader.root().0 {
             return Err(Error::InvalidName {
@@ -1373,6 +1389,7 @@ impl FileSystemWrite for FatWrite {
 
     fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         let (key, slot, _) = self.locate(st, node)?;
         let mut e = self.entry_in(st, key, slot)?;
@@ -1388,6 +1405,7 @@ impl FileSystemWrite for FatWrite {
 
     fn set_attributes(&self, node: NodeId, attributes: FileAttributes) -> Result<()> {
         let mut st = self.lock();
+        self.reopen(&mut st)?;
         let st = &mut *st;
         let (key, slot, entry) = self.locate(st, node)?;
         let mut e = self.entry_in(st, key, slot)?;

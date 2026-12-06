@@ -201,6 +201,40 @@ fn report_of(image: &[u8]) -> atlas_fs_core::fs::CheckReport {
     super::check(Arc::new(MemSource::new(image.to_vec()))).expect("check")
 }
 
+#[test]
+fn a_write_after_a_close_marks_the_volume_dirty_again() {
+    for kind in [FatKind::Fat16, FatKind::Fat32] {
+        let (target, fs) = open(standard(kind).image);
+        let w = fs.writer().unwrap();
+        w.create_dir(fs.root(), "first", &NewTimes::default())
+            .unwrap();
+        w.close().unwrap();
+        assert!(report_of(&target.snapshot()).is_clean(), "{kind:?} closed");
+        // The app closes a volume that has been quiet and goes on writing when asked.
+        w.create_dir(fs.root(), "second", &NewTimes::default())
+            .unwrap();
+        let open_again = report_of(&target.snapshot());
+        assert!(!open_again.is_clean(), "{kind:?}: dirty marks are back");
+        assert!(open_again.is_crash_safe(), "{kind:?}: {open_again:?}");
+        w.close().unwrap();
+        assert!(
+            report_of(&target.snapshot()).is_clean(),
+            "{kind:?} closed again"
+        );
+        let again = mount_writable(
+            Arc::new(MemTarget::new(target.snapshot())),
+            WriteOptions::default(),
+        )
+        .expect("a volume closed twice mounts");
+        let listed = names(&again, again.root());
+        assert!(listed.contains(&"first".to_owned()), "{kind:?}: {listed:?}");
+        assert!(
+            listed.contains(&"second".to_owned()),
+            "{kind:?}: {listed:?}"
+        );
+    }
+}
+
 /// A volume holding what `op` sets up, closed.
 fn prepared(blank: Vec<u8>, op: &Op) -> Vec<u8> {
     let (t, fs) = open(blank);
