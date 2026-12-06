@@ -129,6 +129,22 @@ fn every_operation_reads_back_and_survives_a_remount() {
 }
 
 #[test]
+fn the_write_check_passes_a_clean_volume_writes_nothing_and_refuses_a_dirty_one() {
+    use atlas_fs_core::io::block::BlockSource;
+    for kind in KINDS {
+        let clean = standard(kind).image;
+        let source: Arc<dyn BlockSource> = Arc::new(MemSource::new(clean.clone()));
+        super::write_check(source).expect("a clean volume can be written");
+    }
+    let clean = standard(FatKind::Fat16).image;
+    // The check marked nothing: a mount of the same bytes is still the first to do it.
+    let (target, _fs) = open(clean);
+    let source: Arc<dyn BlockSource> = Arc::new(MemSource::new(target.snapshot()));
+    let error = super::write_check(source).expect_err("a volume left dirty is refused");
+    assert!(error.to_string().contains("not removed cleanly"), "{error}");
+}
+
+#[test]
 fn a_volume_left_dirty_is_refused() {
     let (target, _fs) = open(standard(FatKind::Fat16).image);
     let r = mount_writable(
