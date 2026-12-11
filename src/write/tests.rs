@@ -201,11 +201,10 @@ fn report_of(image: &[u8]) -> atlas_fs_core::fs::CheckReport {
     super::check(Arc::new(MemSource::new(image.to_vec()))).expect("check")
 }
 
-/// A volume as BitLocker To Go leaves one inside (measured, Windows 11): a chain in the FAT that no
-/// directory entry owns. Made here by writing a file and marking only its entry deleted. Returns the image
-/// and the byte range of the file's clusters.
+/// A volume as BitLocker To Go leaves one inside (measured, Windows 11): a run of clusters kept by a file
+/// (`System Volume Information\FVE2.{...}`). Made here by writing a file on an empty volume, so that its
+/// clusters are one run. Returns the image and the byte range of the file's clusters.
 fn volume_with_a_reserved_chain(kind: FatKind) -> (Vec<u8>, std::ops::Range<u64>) {
-    // An empty volume, so that the file's clusters are one run, as BitLocker's are.
     let (target, fs) = open(VolumeBuilder::new(kind).build().image);
     let w = fs.writer().unwrap();
     let data = Data {
@@ -222,7 +221,7 @@ fn volume_with_a_reserved_chain(kind: FatKind) -> (Vec<u8>, std::ops::Range<u64>
     )
     .unwrap();
     w.close().unwrap();
-    let mut image = target.snapshot();
+    let image = target.snapshot();
     let geo = crate::boot::parse(&image[..512]).unwrap();
     let (root, len) = if kind == FatKind::Fat32 {
         (
@@ -243,28 +242,19 @@ fn volume_with_a_reserved_chain(kind: FatKind) -> (Vec<u8>, std::ops::Range<u64>
     let size = u64::from(u32::from_le_bytes(
         image[at + 28..at + 32].try_into().unwrap(),
     ));
-    image[at] = 0xE5;
     let start = geo.cluster_offset(first).unwrap();
     let end = start + size.next_multiple_of(u64::from(geo.cluster_size));
     (image, start..end)
 }
 
 #[test]
-fn clusters_that_bitlocker_keeps_are_not_lost_not_handed_out_and_a_free_run_is_refused() {
+fn clusters_that_bitlocker_keeps_are_never_handed_out_and_a_free_run_is_refused() {
     for kind in KINDS {
         let (image, range) = volume_with_a_reserved_chain(kind);
         let at = |r: &std::ops::Range<u64>| {
             usize::try_from(r.start).unwrap()..usize::try_from(r.end).unwrap()
         };
-        assert!(!report_of(&image).is_clean(), "{kind:?}: lost clusters");
-        let with = super::check::run(
-            Arc::new(MemSource::new(image.clone())),
-            false,
-            std::slice::from_ref(&range),
-        )
-        .unwrap();
-        assert!(with.is_clean(), "{kind:?}: {with:?}");
-        // Mounted with them, a lot of writes never land in the range.
+        // Mounted with the range, a lot of writes never land in it and the check stays clean.
         let target = Arc::new(MemTarget::new(image.clone()));
         let opts = WriteOptions::new(0).under_bitlocker(vec![range.clone()]);
         let fs = mount_writable(target.clone(), opts).unwrap();
