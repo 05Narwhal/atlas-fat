@@ -201,6 +201,109 @@ fn report_of(image: &[u8]) -> atlas_fs_core::fs::CheckReport {
     super::check(Arc::new(MemSource::new(image.to_vec()))).expect("check")
 }
 
+/// A volume as BitLocker To Go leaves one inside (measured, Windows 11): a chain in the FAT that no
+/// directory entry owns. Made here by writing a file and marking only its entry deleted. Returns the image
+/// and the byte range of the file's clusters.
+fn volume_with_a_reserved_chain(kind: FatKind) -> (Vec<u8>, std::ops::Range<u64>) {
+    // An empty volume, so that the file's clusters are one run, as BitLocker's are.
+    let (target, fs) = open(VolumeBuilder::new(kind).build().image);
+    let w = fs.writer().unwrap();
+    let data = Data {
+        len: 20_000,
+        seed: 2,
+    };
+    w.create_file(
+        fs.root(),
+        "RSVD.BIN",
+        &mut data.reader(),
+        data.len,
+        &NewTimes::default(),
+        &mut |_| std::ops::ControlFlow::Continue(()),
+    )
+    .unwrap();
+    w.close().unwrap();
+    let mut image = target.snapshot();
+    let geo = crate::boot::parse(&image[..512]).unwrap();
+    let (root, len) = if kind == FatKind::Fat32 {
+        (
+            geo.cluster_offset(geo.root_cluster).unwrap(),
+            u64::from(geo.cluster_size),
+        )
+    } else {
+        (geo.root_offset, geo.root_bytes)
+    };
+    let root = usize::try_from(root).unwrap();
+    let at = (0..usize::try_from(len).unwrap())
+        .step_by(32)
+        .map(|i| root + i)
+        .find(|&i| &image[i..i + 11] == b"RSVD    BIN")
+        .expect("its entry");
+    let first = u32::from(u16::from_le_bytes([image[at + 26], image[at + 27]]))
+        | u32::from(u16::from_le_bytes([image[at + 20], image[at + 21]])) << 16;
+    let size = u64::from(u32::from_le_bytes(
+        image[at + 28..at + 32].try_into().unwrap(),
+    ));
+    image[at] = 0xE5;
+    let start = geo.cluster_offset(first).unwrap();
+    let end = start + size.next_multiple_of(u64::from(geo.cluster_size));
+    (image, start..end)
+}
+
+#[test]
+fn clusters_that_bitlocker_keeps_are_not_lost_not_handed_out_and_a_free_run_is_refused() {
+    for kind in KINDS {
+        let (image, range) = volume_with_a_reserved_chain(kind);
+        let at = |r: &std::ops::Range<u64>| {
+            usize::try_from(r.start).unwrap()..usize::try_from(r.end).unwrap()
+        };
+        assert!(!report_of(&image).is_clean(), "{kind:?}: lost clusters");
+        let with = super::check::run(
+            Arc::new(MemSource::new(image.clone())),
+            false,
+            std::slice::from_ref(&range),
+        )
+        .unwrap();
+        assert!(with.is_clean(), "{kind:?}: {with:?}");
+        // Mounted with them, a lot of writes never land in the range.
+        let target = Arc::new(MemTarget::new(image.clone()));
+        let opts = WriteOptions::new(0).under_bitlocker(vec![range.clone()]);
+        let fs = mount_writable(target.clone(), opts).unwrap();
+        let w = fs.writer().unwrap();
+        for i in 0..30u64 {
+            let data = Data {
+                len: 9_000,
+                seed: i,
+            };
+            w.create_file(
+                fs.root(),
+                &format!("new{i}.bin"),
+                &mut data.reader(),
+                data.len,
+                &NewTimes::default(),
+                &mut |_| std::ops::ControlFlow::Continue(()),
+            )
+            .unwrap();
+        }
+        assert!(w.check().unwrap().is_clean(), "{kind:?}");
+        w.close().unwrap();
+        assert!(
+            target.snapshot()[at(&range)] == image[at(&range)],
+            "{kind:?}: a write reached BitLocker's clusters"
+        );
+        // A range of free clusters is refused, and so is one in the reserved sectors or past the data.
+        let free = range.end + 16_384..range.end + 20_480;
+        for bad in [free, 0..4096, (1 << 40)..(1 << 40) + 4096] {
+            let error = mount_writable(
+                Arc::new(MemTarget::new(image.clone())),
+                WriteOptions::new(0).under_bitlocker(vec![bad]),
+            )
+            .err()
+            .expect("refused");
+            assert!(error.to_string().contains("BitLocker"), "{kind:?}: {error}");
+        }
+    }
+}
+
 #[test]
 fn a_write_after_a_close_marks_the_volume_dirty_again() {
     for kind in [FatKind::Fat16, FatKind::Fat32] {

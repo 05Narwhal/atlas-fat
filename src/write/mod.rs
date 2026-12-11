@@ -30,7 +30,7 @@ pub mod names;
 mod tests;
 
 use std::collections::HashMap;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use check::check;
@@ -57,17 +57,71 @@ const CHUNK: usize = 1 << 20;
 const KEEP_DIRS: usize = 8;
 
 /// How the volume is mounted for writing.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct WriteOptions {
     /// Seconds to add to UTC for the local time FAT stores.
     pub utc_offset_secs: i32,
+    /// Byte ranges of the volume that something else keeps: BitLocker To Go's three metadata
+    /// blocks and the stored copy of its first sectors, when the volume is the one inside
+    /// BitLocker. Windows chains each in the FAT with no directory entry (measured, Windows 11),
+    /// so the allocator never hands them out; mounting refuses a volume where one is free, and
+    /// [`check`](FileSystemWrite::check) does not call them lost.
+    pub reserved: Vec<Range<u64>>,
 }
 
 impl WriteOptions {
     /// Options for a volume in the time zone `utc_offset_secs` east of UTC.
     pub fn new(utc_offset_secs: i32) -> Self {
-        Self { utc_offset_secs }
+        Self {
+            utc_offset_secs,
+            reserved: Vec::new(),
+        }
     }
+
+    /// The same options for a volume inside BitLocker, whose `reserved` ranges (of the decrypted
+    /// volume) must be in use in the file system.
+    #[must_use]
+    pub fn under_bitlocker(mut self, reserved: Vec<Range<u64>>) -> Self {
+        self.reserved = reserved;
+        self
+    }
+}
+
+/// The clusters of the data area that the byte `range` touches. A range in the reserved sectors or
+/// the FAT or past the data area is refused: the writer cannot keep a write out of it.
+fn reserved_clusters(geo: &Geometry, range: &Range<u64>) -> Result<Vec<u32>> {
+    if range.is_empty() {
+        return Ok(Vec::new());
+    }
+    let size = u64::from(geo.cluster_size).max(1);
+    let end = u64::from(geo.cluster_count)
+        .checked_mul(size)
+        .and_then(|n| n.checked_add(geo.data_offset))
+        .ok_or_else(|| refuse("the volume's data area does not fit"))?;
+    if range.start < geo.data_offset || range.end > end {
+        return Err(refuse(
+            "BitLocker's reserved space is outside the file system's data area",
+        ));
+    }
+    let first = range
+        .start
+        .saturating_sub(geo.data_offset)
+        .checked_div(size)
+        .unwrap_or(0);
+    let last = range
+        .end
+        .saturating_sub(1)
+        .saturating_sub(geo.data_offset)
+        .checked_div(size)
+        .unwrap_or(0);
+    (first..=last)
+        .map(|n| {
+            u32::try_from(n)
+                .ok()
+                .and_then(|n| n.checked_add(2))
+                .ok_or_else(|| refuse("BitLocker's reserved space is outside the data area"))
+        })
+        .collect()
 }
 
 fn refuse(reason: &'static str) -> Error {
@@ -276,6 +330,15 @@ fn open_checked(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<FatW
         return Err(refuse(
             "the volume was not removed cleanly: run Windows' disk check on it first",
         ));
+    }
+    for range in &opts.reserved {
+        for cluster in reserved_clusters(&geo, range)? {
+            if table.entry(cluster)? == 0 {
+                return Err(refuse(
+                    "BitLocker's reserved space is free in the file system, so writing could overwrite it",
+                ));
+            }
+        }
     }
     let fs_info = fs_info_offset(&*source, &geo)?;
     let free = table.count_free_scan()?;
@@ -1428,7 +1491,7 @@ impl FileSystemWrite for FatWrite {
         // Held so that no write moves the volume under the check.
         let st = self.lock();
         let source: Arc<dyn BlockSource> = self.target.clone();
-        check::run(source, !st.closed)
+        check::run(source, !st.closed, &self.opts.reserved)
     }
 
     fn close(&self) -> Result<()> {

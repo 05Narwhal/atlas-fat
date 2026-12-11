@@ -12,6 +12,7 @@
 //! the first). Everything else is [`ProblemKind::Damage`].
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use atlas_fs_core::error::Result;
@@ -35,12 +36,16 @@ const ENTRIES: u32 = 65_536;
 /// volume cannot be read at all (its boot sector, its first FAT, a device
 /// error).
 pub fn check(source: Arc<dyn BlockSource>) -> Result<CheckReport> {
-    run(source, false)
+    run(source, false, &[])
 }
 
 /// As [`check`]. `mounted` says the volume is mounted writable by the caller:
 /// its dirty marks are expected then.
-pub(super) fn run(source: Arc<dyn BlockSource>, mounted: bool) -> Result<CheckReport> {
+pub(super) fn run(
+    source: Arc<dyn BlockSource>,
+    mounted: bool,
+    reserved: &[Range<u64>],
+) -> Result<CheckReport> {
     let mut sector = [0u8; boot::BOOT_LEN];
     let have = usize::try_from(source.len()).map_or(sector.len(), |l| l.min(sector.len()));
     if let Some(dst) = sector.get_mut(..have) {
@@ -61,6 +66,7 @@ pub(super) fn run(source: Arc<dyn BlockSource>, mounted: bool) -> Result<CheckRe
         report: CheckReport::default(),
     };
     walk.copies()?;
+    walk.reserve(reserved);
     if !mounted {
         walk.marks(&sector)?;
     }
@@ -114,6 +120,33 @@ fn signature(slot: &[u8]) -> [u8; 20] {
 impl Walk<'_> {
     fn add(&mut self, kind: ProblemKind, message: String) {
         self.report.add(kind, message);
+    }
+
+    /// Marks the clusters of `reserved` (BitLocker's, byte ranges of the volume) as reached, so that
+    /// they are not lost; a file that claims one is then "in two chains".
+    fn reserve(&mut self, reserved: &[Range<u64>]) {
+        let size = u64::from(self.geo.cluster_size).max(1);
+        for range in reserved {
+            if range.is_empty() || range.start < self.geo.data_offset {
+                continue;
+            }
+            let first = range
+                .start
+                .saturating_sub(self.geo.data_offset)
+                .checked_div(size)
+                .unwrap_or(0);
+            let last = range
+                .end
+                .saturating_sub(1)
+                .saturating_sub(self.geo.data_offset)
+                .checked_div(size)
+                .unwrap_or(0);
+            for n in first..=last.min(u64::from(self.geo.cluster_count).saturating_sub(1)) {
+                if let Some(c) = u32::try_from(n).ok().and_then(|n| n.checked_add(2)) {
+                    self.take(c);
+                }
+            }
+        }
     }
 
     /// Every FAT copy that is kept up to date equals the first.
