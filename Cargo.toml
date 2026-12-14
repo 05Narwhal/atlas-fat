@@ -1,9 +1,9 @@
 [package]
 name = "atlas-fat"
-version = "26.1.0-a"
+version = "26.1.1-a"
 edition = "2024"
 rust-version = "1.88"
-license = "GPL-3.0-or-later"
+license = "MPL-2.0"
 description = "Read and write FAT12, FAT16 and FAT32 volumes: boot sector, cluster chains, 8.3 and long names."
 repository = "https://github.com/05Narwhal/atlas-fat"
 documentation = "https://disk-atlas.julianloy.com/docs"
@@ -17,7 +17,7 @@ authors = ["Julian A. Loy"]
 test-util = []
 
 [dependencies]
-atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.1-a", path = "../atlas-fs-core" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -34,4 +34,4 @@ undocumented_unsafe_blocks = "deny"
 
 [dev-dependencies]
 # The release bar's test kit: crash cuts and the standard operations.
-atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core", features = ["testkit"] }
+atlas-fs-core = { version = "26.1.1-a", path = "../atlas-fs-core", features = ["testkit"] }

@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 26.1.1-a
 
+- Licence: MPL-2.0 (was GPL-3.0-or-later). The version moves to 26.1.1-a so the new licence is on crates.io; earlier releases keep theirs.
 Writing: `write::mount_writable` (`FileSystemWrite`: create, overwrite, rename, move, remove, attributes, times, check) and `write::check`.
 
 ## 26.0.2-a
